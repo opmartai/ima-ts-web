@@ -32,9 +32,11 @@ function formatDate(value: string) {
 export default function ArchivedClient({
   initialDisplayName,
   initialItems,
+  archiveSupported = true,
 }: {
   initialDisplayName: string;
   initialItems: Conversation[];
+  archiveSupported?: boolean;
 }) {
   const router = useRouter();
   const [toast, setToast] = useState("");
@@ -64,7 +66,7 @@ export default function ArchivedClient({
   const loadList = async () => {
     setError("");
     try {
-      const response = await fetchWithUserAutoRefresh("/api/conversations?status=archived", {
+      const response = await fetchWithUserAutoRefresh("/api/v1/chat/sessions?status=archived", {
         method: "GET",
       });
       const json = (await response.json().catch(() => null)) as
@@ -96,24 +98,13 @@ export default function ArchivedClient({
     setMessages([]);
 
     try {
-      const [detailRes, msgRes] = await Promise.all([
-        fetchWithUserAutoRefresh(`/api/conversations/${encodeURIComponent(id)}`, {
-          method: "GET",
-        }),
-        fetchWithUserAutoRefresh(`/api/conversations/${encodeURIComponent(id)}/messages`, {
-          method: "GET",
-        }),
-      ]);
+      const current = items.find((item) => item.id === id) ?? null;
+      setDetail(current);
 
-      const detailJson = (await detailRes.json().catch(() => null)) as
-        | { code: number; message?: string; data?: Conversation }
-        | null;
-      if (!detailRes.ok || !detailJson || detailJson.code !== 0 || !detailJson.data) {
-        setError(detailJson?.message || "获取对话详情失败");
-        return;
-      }
-      setDetail(detailJson.data);
-
+      const msgRes = await fetchWithUserAutoRefresh(
+        `/api/v1/chat/sessions/${encodeURIComponent(id)}/messages`,
+        { method: "GET" }
+      );
       const msgJson = (await msgRes.json().catch(() => null)) as
         | { code: number; message?: string; data?: { items?: Array<Record<string, unknown>> } }
         | null;
@@ -150,6 +141,44 @@ export default function ArchivedClient({
     const timer = window.setTimeout(() => setToast(""), 2000);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  if (!archiveSupported) {
+    return (
+      <div className={shell.frame}>
+        <div className={shell.body}>
+          <aside className={shell.sidebar} aria-label="侧边栏">
+            <UserAvatarMenu displayName={initialDisplayName} isAdmin={false} />
+          </aside>
+          <main className={styles.stage}>
+            <div className={styles.shell} aria-label="已归档对话">
+              <header className={styles.topbar}>
+                <div className={styles.topbarLeft}>
+                  <button
+                    className={styles.topbarBack}
+                    type="button"
+                    aria-label="返回首页"
+                    onClick={() => router.push("/")}
+                  >
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path
+                        d="M15 18 9 12l6-6"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </button>
+                  <div className={styles.topbarTitle}>已归档</div>
+                </div>
+              </header>
+              <div className={styles.empty}>当前后端版本暂不支持归档/反归档对话。</div>
+            </div>
+          </main>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={shell.frame}>

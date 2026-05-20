@@ -89,7 +89,55 @@
 .layout {
   flex: 1;
   min-height: 0;
+  display: grid;
+  grid-template-columns: 275px 1fr;
+}
+
+.side {
+  width: 275px;
+  min-width: 275px;
+  max-width: 275px;
+  flex: 0 0 275px;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 10px 18px;
+  border-right: 1px solid rgba(29, 27, 32, 0.08);
+  background: rgba(255, 255, 255, 0.76);
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.sideItem {
+  width: 255px;
+  max-width: 100%;
+  min-height: 56px;
+  border-radius: 14px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding: 0 14px;
+  text-align: left;
+  font-size: 18px;
+  font-weight: 850;
+  letter-spacing: -0.01em;
+  color: rgba(29, 27, 32, 0.84);
+}
+
+.sideItemLabel {
+  min-width: 0;
+}
+
+.sideItem:hover {
+  background: rgba(29, 27, 32, 0.05);
+}
+
+.sideItemActive {
+  background: rgba(206, 232, 221, 0.55);
 }
 
 .content {
@@ -133,6 +181,27 @@
   font-weight: 850;
   color: rgba(29, 27, 32, 0.78);
   margin: 16px 0 10px;
+}
+
+.sectionTitleRow {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  margin: 16px 0 10px;
+  flex-wrap: wrap;
+}
+
+.sectionTitleRow .sectionTitle {
+  margin: 0;
+}
+
+.sectionSelect {
+  height: 34px;
+  padding: 0 10px;
+  min-width: 210px;
+  max-width: 240px;
+  flex: 0 0 240px;
 }
 
 .state,
@@ -259,7 +328,423 @@
 }
 
 .documentTable .tableRow {
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.7fr) minmax(0, 0.75fr) minmax(0, 0.55fr) minmax(0, 0.9fr);
+  grid-template-columns:
+    minmax(0, 1.8fr)
+    minmax(0, 1.1fr)
+    minmax(0, 1.15fr)
+    minmax(140px, 1.35fr)
+    minmax(0, 1.3fr);
+}
+
+.knowledgeTable .tableRow {
+  grid-template-columns:
+    minmax(0, 1.8fr)
+    minmax(0, 1.1fr)
+    minmax(0, 1.15fr)
+    minmax(140px, 1.35fr)
+    minmax(0, 1.3fr);
+}
+
+.authorizationTable .tableRow {
+  grid-template-columns:
+    minmax(0, 1.6fr)
+    minmax(0, 0.8fr)
+    minmax(150px, 1.2fr)
+    minmax(0, 0.8fr);
+}
+
+.knowledgeTable {
+  overflow: visible;
+}
+
+.kbNameWrap {
+  position: relative;
+  min-width: 0;
+  z-index: 3;
+}
+
+.kbNameButton {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: rgba(29, 27, 32, 0.86);
+  font: inherit;
+  font-weight: 760;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.kbNameButton:hover,
+.kbNameButton:focus-visible {
+  color: rgba(10, 115, 70, 0.96);
+  outline: none;
+}
+
+.kbDetailPopover {
+  position: fixed;
+  z-index: 550;
+  width: 360px;
+  min-height: 120px;
+  max-height: min(400px, calc(100vh - 80px));
+  overflow: auto;
+  border-radius: 14px;
+  border: 1px solid rgba(29, 27, 32, 0.12);
+  background: rgba(255, 255, 255, 0.99);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.18);
+  padding: 14px;
+  color: rgba(29, 27, 32, 0.84);
+  animation: jobsFadeIn 0.15s ease;
+}
+
+.kbDetailPopover .jobsHeader {
+  margin-bottom: 10px;
+}
+
+.kbDetailPopover .jobItem {
+  padding: 12px;
+}
+
+.kbDetailInfo {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: rgba(29, 27, 32, 0.48);
+}
+
+.kbDetailInfo span {
+  overflow-wrap: anywhere;
+}
+
+.kbDescriptionLine {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 0;
+  width: 100%;
+}
+
+.kbDescriptionLabel {
+  flex: 0 0 auto;
+}
+
+.kbDescriptionValue {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.kbDescriptionInput {
+  min-width: 0;
+  width: 190px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(10, 159, 85, 0.34);
+  background: rgba(255, 255, 255, 0.96);
+  color: rgba(29, 27, 32, 0.82);
+  padding: 0 8px;
+  outline: none;
+  font: inherit;
+  line-height: 1.2;
+}
+
+.kbDescriptionInput:focus {
+  box-shadow: 0 0 0 3px rgba(10, 159, 85, 0.12);
+}
+
+.kbDescriptionMenuWrap {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+.kbDescriptionDots {
+  width: 28px;
+  height: 24px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(29, 27, 32, 0.5);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+}
+
+.kbDescriptionDots span {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.kbDescriptionDots:hover {
+  background: rgba(29, 27, 32, 0.06);
+  color: rgba(29, 27, 32, 0.78);
+}
+
+.kbDetailHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.kbDetailTitle {
+  min-width: 0;
+  font-size: 15px;
+  line-height: 1.3;
+  font-weight: 850;
+  color: rgba(29, 27, 32, 0.92);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kbDetailClose {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(29, 27, 32, 0.56);
+  font-size: 13px;
+  font-weight: 850;
+  cursor: pointer;
+}
+
+.kbDetailClose:hover {
+  background: rgba(29, 27, 32, 0.06);
+  color: rgba(29, 27, 32, 0.86);
+}
+
+.kbDetailMeta {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(29, 27, 32, 0.56);
+}
+
+.kbDetailMeta span {
+  max-width: 100%;
+  border-radius: 999px;
+  background: rgba(29, 27, 32, 0.05);
+  padding: 4px 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kbDetailField {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kbDetailField span {
+  font-size: 12px;
+  font-weight: 780;
+  color: rgba(29, 27, 32, 0.62);
+}
+
+.kbDetailTextarea {
+  width: 100%;
+  min-height: 76px;
+  max-height: 140px;
+  resize: vertical;
+  border-radius: 12px;
+  border: 1px solid rgba(29, 27, 32, 0.12);
+  background: rgba(29, 27, 32, 0.03);
+  padding: 10px 11px;
+  outline: none;
+  color: rgba(29, 27, 32, 0.86);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.kbDetailTextarea:focus {
+  border-color: rgba(10, 159, 85, 0.62);
+  box-shadow: 0 0 0 3px rgba(10, 159, 85, 0.14);
+}
+
+.kbDetailError {
+  margin-top: 8px;
+  border-radius: 10px;
+  background: rgba(205, 57, 57, 0.08);
+  padding: 8px 10px;
+  color: rgba(155, 35, 35, 0.94);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.kbDetailActions {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+}
+
+.kbDetailActions span {
+  min-width: 0;
+  font-size: 12px;
+  color: rgba(29, 27, 32, 0.48);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kbDetailActions .primaryBtn {
+  height: 36px;
+  padding: 0 13px;
+}
+
+/* Document jobs tooltip */
+.jobsPopover {
+  position: fixed;
+  z-index: 550;
+  left: 0;
+  top: 0;
+  width: 360px;
+  min-height: 120px;
+  max-height: min(400px, calc(100vh - 80px));
+  overflow: auto;
+  border-radius: 14px;
+  border: 1px solid rgba(29, 27, 32, 0.12);
+  background: rgba(255, 255, 255, 0.99);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.18);
+  padding: 14px;
+  color: rgba(29, 27, 32, 0.84);
+  pointer-events: auto;
+  animation: jobsFadeIn 0.15s ease;
+}
+
+@keyframes jobsFadeIn {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.jobsHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.jobsTitle {
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.3;
+  font-weight: 850;
+  color: rgba(29, 27, 32, 0.92);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jobsLoading,
+.jobsError,
+.jobsEmpty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: rgba(29, 27, 32, 0.52);
+}
+
+.jobsError {
+  color: rgba(155, 35, 35, 0.94);
+  background: rgba(205, 57, 57, 0.06);
+  border-radius: 10px;
+}
+
+.jobsList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.jobItem {
+  border-radius: 12px;
+  border: 1px solid rgba(29, 27, 32, 0.08);
+  background: rgba(29, 27, 32, 0.025);
+  padding: 10px 12px;
+}
+
+.jobTopRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.jobType {
+  font-size: 13px;
+  font-weight: 780;
+  color: rgba(29, 27, 32, 0.82);
+}
+
+.jobStatus {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(29, 27, 32, 0.06);
+  color: rgba(29, 27, 32, 0.66);
+}
+
+.jobStatusActive {
+  background: rgba(10, 159, 85, 0.12);
+  color: rgba(7, 111, 63, 0.96);
+}
+
+.jobProgressBar {
+  margin-top: 8px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(29, 27, 32, 0.08);
+  overflow: hidden;
+}
+
+.jobProgressFill {
+  height: 100%;
+  border-radius: 999px;
+  background: rgba(10, 159, 85, 0.68);
+  transition: width 0.3s ease;
+}
+
+.jobErrorMsg {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: rgba(155, 35, 35, 0.88);
+  background: rgba(205, 57, 57, 0.06);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+
+.jobMeta {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: rgba(29, 27, 32, 0.44);
 }
 
 .orderTable .tableRow {
@@ -304,6 +789,10 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.wideActionPanel {
+  grid-column: 1 / -1;
 }
 
 .actionPanelText {
@@ -604,6 +1093,12 @@
   gap: 8px;
 }
 
+.actionSelect {
+  min-width: 108px;
+  max-width: 140px;
+  padding-right: 30px;
+}
+
 .planGrid {
   margin-top: 18px;
   display: grid;
@@ -676,6 +1171,17 @@
 }
 
 @media (max-width: 1100px) {
+  .layout {
+    grid-template-columns: 255px 1fr;
+  }
+
+  .side {
+    width: 255px;
+    min-width: 255px;
+    max-width: 255px;
+    flex-basis: 255px;
+  }
+
   .metricGrid,
   .planGrid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -692,6 +1198,27 @@
 }
 
 @media (max-width: 760px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+
+  .side {
+    width: auto;
+    min-width: 0;
+    max-width: none;
+    flex-basis: auto;
+    border-right: 0;
+    border-bottom: 1px solid rgba(29, 27, 32, 0.08);
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 10px;
+  }
+
+  .sideItem {
+    width: auto;
+    flex: 0 0 auto;
+  }
+
   .topbar {
     height: auto;
     align-items: stretch;

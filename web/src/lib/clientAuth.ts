@@ -18,6 +18,11 @@ type CacheEntry = {
 
 const memoryCache = new Map<string, CacheEntry>();
 
+let refreshInFlight: Promise<boolean> | null = null;
+let adminRefreshInFlight: Promise<boolean> | null = null;
+let refreshCooldownUntil = 0;
+let adminRefreshCooldownUntil = 0;
+
 function getMethod(init?: RequestInit) {
   return (init?.method ?? "GET").toUpperCase();
 }
@@ -33,7 +38,7 @@ function shouldCache(input: FetchArgs[0], init?: RequestInit) {
   if (getMethod(init) !== "GET") return false;
   if (init?.cache === "no-store" || init?.cache === "reload") return false;
   const url = cacheableUrl(input);
-  return url.startsWith("/api/") && !url.includes("/api/auth/refresh");
+  return url.startsWith("/api/") && !url.includes("/api/v1/auth/refresh");
 }
 
 function cacheKey(input: FetchArgs[0]) {
@@ -174,13 +179,66 @@ export async function fetchWithLocalCache(
   return response;
 }
 
-async function tryRefreshUserToken() {
-  const response = await fetch("/api/auth/refresh", { method: "POST" });
-  if (!response.ok) return false;
-  const json = (await response.json().catch(() => null)) as
-    | { code: number; message?: string }
-    | null;
-  return !!json && json.code === 0;
+function shouldRetryAfterRefresh(response: Response) {
+  return response.status === 401 || response.status === 403;
+}
+
+async function tryRefreshToken(mode: "user" | "admin") {
+  if (typeof window === "undefined") return false;
+
+  const now = Date.now();
+  const isAdmin = mode === "admin";
+  if (now < (isAdmin ? adminRefreshCooldownUntil : refreshCooldownUntil)) return false;
+  const inFlight = isAdmin ? adminRefreshInFlight : refreshInFlight;
+  if (inFlight) return inFlight;
+
+  const refreshPromise = (async () => {
+    try {
+      const response = await fetch("/api/v1/auth/refresh", {
+        method: "POST",
+        headers: isAdmin ? { "Content-Type": "application/json" } : undefined,
+        body: isAdmin ? JSON.stringify({ admin: true }) : undefined,
+      });
+      const json = (await response.json().catch(() => null)) as
+        | { code: number; message?: string }
+        | null;
+      const ok = response.ok && !!json && json.code === 0;
+      if (ok) {
+        if (isAdmin) {
+          adminRefreshCooldownUntil = 0;
+        } else {
+          refreshCooldownUntil = 0;
+        }
+        return true;
+      }
+
+      const code = json?.code;
+      // 缺少 refreshToken / refresh 失效时，短时间内不要反复请求 refresh，避免日志刷屏
+      if (response.status === 400 || code === 400100) {
+        if (isAdmin) adminRefreshCooldownUntil = Date.now() + 60_000;
+        else refreshCooldownUntil = Date.now() + 60_000;
+      } else if (response.status === 401 || response.status === 403) {
+        if (isAdmin) adminRefreshCooldownUntil = Date.now() + 60_000;
+        else refreshCooldownUntil = Date.now() + 60_000;
+      } else {
+        if (isAdmin) adminRefreshCooldownUntil = Date.now() + 15_000;
+        else refreshCooldownUntil = Date.now() + 15_000;
+      }
+      return false;
+    } catch {
+      if (isAdmin) adminRefreshCooldownUntil = Date.now() + 15_000;
+      else refreshCooldownUntil = Date.now() + 15_000;
+      return false;
+    } finally {
+      if (isAdmin) adminRefreshInFlight = null;
+      else refreshInFlight = null;
+    }
+  })();
+
+  if (isAdmin) adminRefreshInFlight = refreshPromise;
+  else refreshInFlight = refreshPromise;
+
+  return refreshPromise;
 }
 
 export async function fetchWithUserAutoRefresh(
@@ -188,9 +246,23 @@ export async function fetchWithUserAutoRefresh(
 ): Promise<Response> {
   const [input, init] = args;
   const first = await fetchWithLocalCache(input, init);
-  if (first.status !== 401) return first;
+  if (!shouldRetryAfterRefresh(first)) return first;
 
-  const refreshed = await tryRefreshUserToken().catch(() => false);
+  const refreshed = await tryRefreshToken("user").catch(() => false);
+  if (!refreshed) return first;
+
+  clearLocalApiCache();
+  return fetchWithLocalCache(input, init);
+}
+
+export async function fetchWithAdminAutoRefresh(
+  ...args: FetchArgs
+): Promise<Response> {
+  const [input, init] = args;
+  const first = await fetchWithLocalCache(input, init);
+  if (!shouldRetryAfterRefresh(first)) return first;
+
+  const refreshed = await tryRefreshToken("admin").catch(() => false);
   if (!refreshed) return first;
 
   clearLocalApiCache();

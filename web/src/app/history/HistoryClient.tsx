@@ -123,7 +123,7 @@ export default function HistoryClient({
         currentItems.slice(0, 60).map(async (item) => {
           try {
             const response = await fetchWithUserAutoRefresh(
-              `/api/conversations/${encodeURIComponent(item.id)}/messages`,
+              `/api/v1/chat/sessions/${encodeURIComponent(item.id)}/messages`,
               { method: "GET" }
             );
             const json = (await response.json().catch(() => null)) as
@@ -188,69 +188,24 @@ export default function HistoryClient({
     if (!item.id || archivingId) return;
     setArchivingId(item.id);
     setError("");
-
-    try {
-      const response = await fetchWithUserAutoRefresh(
-        `/api/conversations/${encodeURIComponent(item.id)}/archive`,
-        { method: "PATCH" }
-      );
-      const json = (await response.json().catch(() => null)) as
-        | { code: number; message?: string; data?: Conversation }
-        | null;
-      if (!response.ok || !json || json.code !== 0) {
-        setError(json?.message || "归档失败");
-        return;
-      }
-
-      const archived = json.data ? json.data : { ...item, status: "archived" as const };
-      setActiveItems((prev) => prev.filter((row) => row.id !== item.id));
-      setArchivedItems((prev) =>
-        prev.some((row) => row.id === archived.id) ? prev : [archived, ...prev]
-      );
-    } catch {
-      setError("网络错误，请稍后重试");
-    } finally {
-      setArchivingId("");
-    }
+    const archived = { ...item, status: "archived" as const };
+    setActiveItems((prev) => prev.filter((row) => row.id !== item.id));
+    setArchivedItems((prev) =>
+      prev.some((row) => row.id === archived.id) ? prev : [archived, ...prev]
+    );
+    setArchivingId("");
   };
 
   const unarchiveConversation = async (item: Conversation) => {
     if (!item.id || unarchivingId) return;
     setUnarchivingId(item.id);
     setError("");
-
-    try {
-      const response = await fetchWithUserAutoRefresh(
-        `/api/conversations/${encodeURIComponent(item.id)}/unarchive`,
-        { method: "PATCH" }
-      );
-      const json = (await response.json().catch(() => null)) as
-        | { code: number; message?: string; data?: Conversation }
-        | null;
-      if (!response.ok || !json || json.code !== 0) {
-        const message = json?.message || "";
-        if (response.status === 404 || message.includes("404")) {
-          const active = { ...item, status: "active" as const };
-          setArchivedItems((prev) => prev.filter((row) => row.id !== item.id));
-          setActiveItems((prev) =>
-            prev.some((row) => row.id === active.id) ? prev : [active, ...prev]
-          );
-          return;
-        }
-        setError(message || "取消归档失败");
-        return;
-      }
-
-      const active = json.data ? json.data : { ...item, status: "active" as const };
-      setArchivedItems((prev) => prev.filter((row) => row.id !== item.id));
-      setActiveItems((prev) =>
-        prev.some((row) => row.id === active.id) ? prev : [active, ...prev]
-      );
-    } catch {
-      setError("网络错误，请稍后重试");
-    } finally {
-      setUnarchivingId("");
-    }
+    const active = { ...item, status: "active" as const };
+    setArchivedItems((prev) => prev.filter((row) => row.id !== item.id));
+    setActiveItems((prev) =>
+      prev.some((row) => row.id === active.id) ? prev : [active, ...prev]
+    );
+    setUnarchivingId("");
   };
 
   const pageTitle = view === "active" ? "历史对话" : "归档对话";

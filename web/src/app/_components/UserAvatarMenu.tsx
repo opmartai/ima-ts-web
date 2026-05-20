@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { usePathname, useRouter } from "next/navigation";
+import { useRouter } from "next/navigation";
 import { clearLocalApiCache } from "@/lib/clientAuth";
 import shell from "../page.module.css";
 
@@ -13,19 +13,61 @@ export default function UserAvatarMenu({
   isAdmin: boolean;
 }) {
   const router = useRouter();
-  const pathname = usePathname();
   const [open, setOpen] = useState(false);
+  const [menuPlacement, setMenuPlacement] = useState<"up" | "down">("down");
   const [loggingOut, setLoggingOut] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const userName = isAdmin ? "管理员" : displayName || "用户";
-  const isHistory = pathname === "/history";
+
+  // 菜单打开时，让祖先 sidebar 的 overflow 变为 visible，这样 position:absolute 的菜单就不会被裁剪
+  useEffect(() => {
+    if (!open) return;
+    const sidebar = wrapRef.current?.closest(`.${shell.sidebar}`) as HTMLElement | null;
+    if (!sidebar) return;
+    sidebar.style.overflow = "visible";
+    return () => {
+      sidebar.style.overflow = "";
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const updatePlacement = () => {
+      const anchor = wrapRef.current;
+      const menu = menuRef.current;
+      if (!anchor || !menu) return;
+
+      const anchorRect = anchor.getBoundingClientRect();
+      const menuHeight = Math.min(menu.scrollHeight, window.innerHeight - 32);
+      const spaceBelow = window.innerHeight - anchorRect.top;
+      const spaceAbove = anchorRect.bottom;
+
+      if (spaceBelow >= menuHeight + 12 || spaceBelow >= spaceAbove) {
+        setMenuPlacement("down");
+      } else {
+        setMenuPlacement("up");
+      }
+    };
+
+    const rafId = window.requestAnimationFrame(updatePlacement);
+    window.addEventListener("resize", updatePlacement);
+    window.addEventListener("scroll", updatePlacement, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", updatePlacement);
+      window.removeEventListener("scroll", updatePlacement, true);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
-      if (target && wrapRef.current?.contains(target)) return;
+      if (!target) return;
+      if (wrapRef.current?.contains(target)) return;
       setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -44,7 +86,7 @@ export default function UserAvatarMenu({
     if (loggingOut) return;
     setLoggingOut(true);
     setOpen(false);
-    const url = isAdmin ? "/api/admin/auth/logout" : "/api/auth/logout";
+    const url = "/api/v1/auth/logout";
     await fetch(url, { method: "POST" }).catch(() => null);
     clearLocalApiCache();
     router.refresh();
@@ -64,7 +106,17 @@ export default function UserAvatarMenu({
         </button>
 
         {open ? (
-          <div className={shell.avatarMenu} role="menu" aria-label="用户菜单">
+          <div
+            ref={menuRef}
+            className={shell.avatarMenu}
+            role="menu"
+            aria-label="用户菜单"
+            style={
+              menuPlacement === "down"
+                ? { top: 0, bottom: "auto" }
+                : { bottom: 0, top: "auto" }
+            }
+          >
             <button
               className={shell.avatarMenuHeaderBtn}
               type="button"
@@ -87,10 +139,8 @@ export default function UserAvatarMenu({
             {isAdmin ? (
               <>
                 {[
-                  ["monitoring", "监控与审计"],
                   ["knowledge", "知识库管理"],
-                  ["plans", "订阅计划管理"],
-                  ["orders", "订单管理"],
+                  ["authorization", "管理授权"],
                 ].map(([view, label]) => (
                   <button
                     className={shell.avatarMenuItem}
@@ -132,118 +182,8 @@ export default function UserAvatarMenu({
                     <span>{label}</span>
                   </button>
                 ))}
-
-                <div className={shell.avatarMenuDivider} aria-hidden="true" />
-
-                <button
-                  className={shell.avatarMenuItem}
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOpen(false);
-                    router.push("/");
-                  }}
-                >
-                  <svg
-                    className={shell.avatarMenuItemIcon}
-                    width="20"
-                    height="20"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M4 10.8 12 4l8 6.8V20a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1v-9.2Z"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                  <span>返回首页</span>
-                </button>
               </>
-            ) : (
-              <>
-                <button
-                  className={shell.avatarMenuItem}
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOpen(false);
-                    router.push("/subscribe");
-                  }}
-                >
-                  <svg
-                    className={shell.avatarMenuItemIcon}
-                    width="20"
-                    height="20"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M4.5 7.5h15v9c0 1.1-.9 2-2 2h-11c-1.1 0-2-.9-2-2v-9Z"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinejoin="round"
-                    />
-                    <path
-                      d="M4.5 9.5h15"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinecap="round"
-                    />
-                    <path
-                      d="M8 6.5h8"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  <span>订阅</span>
-                </button>
-
-                <button
-                  className={shell.avatarMenuItem}
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOpen(false);
-                    router.push("/organization");
-                  }}
-                >
-                  <svg
-                    className={shell.avatarMenuItemIcon}
-                    width="20"
-                    height="20"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M7 7.5a5 5 0 0 1 10 0v1.3H7V7.5Z"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinejoin="round"
-                    />
-                    <path
-                      d="M5.5 20v-7.2c0-.9.7-1.6 1.6-1.6h9.8c.9 0 1.6.7 1.6 1.6V20"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinejoin="round"
-                    />
-                    <path
-                      d="M9.2 14.2h5.6"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  <span>组织</span>
-                </button>
-
-              </>
-            )}
+            ) : null}
 
             <button
               className={`${shell.avatarMenuItem} ${shell.avatarMenuItemDanger}`}
@@ -285,42 +225,6 @@ export default function UserAvatarMenu({
           </div>
         ) : null}
       </div>
-
-      <div className={shell.sidebarSpacer} />
-      <button
-        className={`${shell.sidebarIconBtn} ${
-          isHistory ? shell.sidebarIconBtnActive : ""
-        }`}
-        type="button"
-        aria-label="历史记录"
-        onClick={() => {
-          setOpen(false);
-          router.push("/history");
-        }}
-      >
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M12 8v5l3 2"
-            stroke="currentColor"
-            strokeWidth="1.9"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-          <path
-            d="M4.7 12a7.3 7.3 0 1 0 2.1-5.15"
-            stroke="currentColor"
-            strokeWidth="1.9"
-            strokeLinecap="round"
-          />
-          <path
-            d="M4.8 5.1v3.8h3.8"
-            stroke="currentColor"
-            strokeWidth="1.9"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      </button>
     </div>
   );
 }

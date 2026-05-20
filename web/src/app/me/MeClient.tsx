@@ -28,7 +28,7 @@ export default function MeClient({
   const logout = async () => {
     if (loggingOut) return;
     setLoggingOut(true);
-    await fetch(isAdmin ? "/api/admin/auth/logout" : "/api/auth/logout", {
+    await fetch("/api/v1/auth/logout", {
       method: "POST",
     }).catch(() => null);
     clearLocalApiCache();

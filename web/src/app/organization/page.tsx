@@ -1,29 +1,8 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import OrganizationClient from "./OrganizationClient";
-import { apiFetch } from "@/lib/backend";
-
-type Organization = {
-  id: string;
-  owner_user_id: string;
-  name: string;
-  industry: string | null;
-  amazon_site: string | null;
-  status: string;
-  created_at: string;
-  updated_at: string;
-};
-
-type OrganizationMember = {
-  id: string;
-  organization_id: string;
-  user_id: string;
-  role: "owner" | "admin" | "member";
-  status: string;
-  joined_at: string;
-  created_at: string;
-  updated_at: string;
-};
+import UserAvatarMenu from "../_components/UserAvatarMenu";
+import shell from "../page.module.css";
+import styles from "./page.module.css";
 
 export default async function OrganizationPage() {
   const cookieStore = await cookies();
@@ -31,21 +10,28 @@ export default async function OrganizationPage() {
   if (!isUser) redirect("/?auth=user");
   const displayName = cookieStore.get("ima_user_display_name")?.value ?? "用户";
 
-  const current = await apiFetch<{ organization: Organization; member: OrganizationMember }>(
-    "/organizations/current",
-    { method: "GET", user: true }
-  );
-  const members = await apiFetch<{ items: OrganizationMember[] }>(
-    "/organizations/current/members",
-    { method: "GET", user: true }
-  );
-
   return (
-    <OrganizationClient
-      initialDisplayName={displayName}
-      initialOrganization={current.organization}
-      initialSelfMember={current.member}
-      initialMembers={members.items ?? []}
-    />
+    <div className={shell.frame}>
+      <div className={shell.body}>
+        <aside className={shell.sidebar} aria-label="侧边栏">
+          <UserAvatarMenu displayName={displayName} isAdmin={false} />
+        </aside>
+        <main className={styles.stage}>
+          <section className={styles.shell} aria-label="组织设置">
+            <header className={styles.topbar} aria-label="顶部栏">
+              <div className={styles.topbarTitle}>组织设置</div>
+            </header>
+            <div className={styles.layout}>
+              <div className={styles.content}>
+                <section className={styles.contentInner} aria-label="组织暂不可用">
+                  <h1 className={styles.sectionTitle}>组织功能暂不可用</h1>
+                  <p className={styles.hint}>当前接口清单未开放组织管理能力。</p>
+                </section>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
   );
 }

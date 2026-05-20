@@ -3,22 +3,32 @@
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { createPortal } from "react-dom";
 import styles from "./page.module.css";
 import { clearLocalApiCache, fetchWithUserAutoRefresh } from "@/lib/clientAuth";
 
 type ThinkingMode = "fast" | "deep";
-type ModelId = "deepseek";
+type ModelId = string;
 type AuthMode = "wechat" | "admin";
+type ReasoningStepStatus = "pending" | "active" | "done" | "error";
+type ReasoningStep = {
+  id: string;
+  title: string;
+  detail?: string;
+  status: ReasoningStepStatus;
+};
 type AnswerReference = {
   document_id: string;
   title: string;
   snippet?: string;
+  preview_url?: string;
 };
 type ChatMessage = {
   id: string;
   sender: "user" | "ai";
   content: string;
   references?: AnswerReference[];
+  reasoningSteps?: ReasoningStep[];
 };
 type KnowledgeBase = {
   id: string;
@@ -26,6 +36,83 @@ type KnowledgeBase = {
   description?: string;
   scope?: string;
   status?: string;
+};
+type LlmModelOption = {
+  id: string;
+  name: string;
+  description: string;
+  isDefault?: boolean;
+};
+type ConversationListItem = {
+  id: string;
+  title: string;
+  status: string;
+  last_message_at: string | null;
+  updated_at: string;
+};
+const REFERENCE_CACHE_VERSION = "v2";
+const ANSWER_EVENT_NAMES = new Set([
+  "",
+  "token",
+  "delta",
+  "answer",
+  "answer_delta",
+  "content",
+  "message",
+  "message_delta",
+  "response",
+  "response_delta",
+]);
+const REFERENCE_EVENT_NAMES = new Set([
+  "citation",
+  "citations",
+  "retrieval",
+  "retrieved",
+  "search",
+  "search_result",
+  "search_results",
+  "document",
+  "documents",
+  "file",
+  "file_preview",
+]);
+const PROGRESS_EVENT_LABELS: Record<string, string> = {
+  queued: "排队中",
+  started: "开始处理",
+  query_rewrite: "改写问题",
+  query_rewritten: "改写问题",
+  question_decomposition: "拆解问题",
+  query_decomposition: "拆解问题",
+  decomposition: "拆解问题",
+  plan: "规划回答路径",
+  planning: "规划回答路径",
+  sub_question: "处理子问题",
+  sub_question_start: "处理子问题",
+  sub_question_done: "子问题完成",
+  hop_start: "开始多跳检索",
+  hop_done: "完成一轮检索",
+  retrieval: "检索资料",
+  retrieved: "检索完成",
+  search: "搜索资料",
+  search_result: "搜索结果",
+  search_results: "搜索结果",
+  rerank: "筛选资料",
+  reranking: "筛选资料",
+  citation: "整理引用",
+  citations: "整理引用",
+  answer_start: "生成回答",
+  generation_start: "生成回答",
+  message_end: "回答完成",
+  answer_end: "回答完成",
+  stop: "回答完成",
+  cancel_requested: "正在取消",
+  cancelled: "已取消",
+};
+const FALLBACK_LLM_MODEL: LlmModelOption = {
+  id: "deepseek",
+  name: "DeepSeek",
+  description: "通用逻辑推理",
+  isDefault: true,
 };
 
 function renderInlineMarkdown(text: string, keyPrefix: string): ReactNode[] {
@@ -213,41 +300,254 @@ function renderMarkdown(content: string) {
   return blocks;
 }
 
+function stripMarkdownSyntax(content: string) {
+  return content
+    .replace(/\r\n/g, "\n")
+    .replace(/^\s{0,3}#{1,6}\s*/gm, "")
+    .replace(/^\s{0,3}>\s?/gm, "")
+    .replace(/^\s{0,3}(?:[-*+]|\d+\.)\s+/gm, "")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/^[-=]{2,}\s*$/gm, "")
+    .trim();
+}
+
+function pickString(...candidates: unknown[]) {
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return "";
+}
+
+function pickLongestString(...candidates: unknown[]) {
+  let longest = "";
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const normalized = candidate.trim();
+    if (!normalized) continue;
+    if (normalized.length > longest.length) longest = normalized;
+  }
+  return longest;
+}
+
+function normalizePreviewUrl(value: unknown) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("/")) return trimmed;
+  return "";
+}
+
+function pickArrayField(record: Record<string, unknown> | null, keys: string[]) {
+  if (!record) return null;
+  for (const key of keys) {
+    const value = record[key];
+    if (Array.isArray(value)) return value;
+  }
+  return null;
+}
+
 function normalizeReference(value: unknown): AnswerReference | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    return { document_id: trimmed, title: trimmed };
+  }
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
-  const documentId =
-    typeof record.document_id === "string"
-      ? record.document_id
-      : typeof record.documentID === "string"
-        ? record.documentID
-        : "";
-  const rawTitle = typeof record.title === "string" ? record.title.trim() : "";
-  const snippet = typeof record.snippet === "string" ? record.snippet.trim() : "";
-  if (!documentId && !rawTitle && !snippet) return null;
+  const nestedDoc =
+    record.document && typeof record.document === "object"
+      ? (record.document as Record<string, unknown>)
+      : record.doc && typeof record.doc === "object"
+        ? (record.doc as Record<string, unknown>)
+        : record.source && typeof record.source === "object"
+          ? (record.source as Record<string, unknown>)
+          : null;
+
+  const documentId = pickString(
+    record.document_id,
+    record.documentID,
+    record.documentId,
+    record.doc_id,
+    record.docId,
+    record.source_id,
+    record.sourceId,
+    record.id,
+    nestedDoc?.document_id,
+    nestedDoc?.documentID,
+    nestedDoc?.documentId,
+    nestedDoc?.doc_id,
+    nestedDoc?.docId,
+    nestedDoc?.source_id,
+    nestedDoc?.sourceId,
+    nestedDoc?.id
+  );
+  const rawTitle = pickString(
+    record.title,
+    record.document_title,
+    record.documentTitle,
+    record.name,
+    record.filename,
+    record.file_name,
+    record.fileName,
+    nestedDoc?.title,
+    nestedDoc?.document_title,
+    nestedDoc?.documentTitle,
+    nestedDoc?.name,
+    nestedDoc?.filename,
+    nestedDoc?.file_name,
+    nestedDoc?.fileName
+  );
+  const snippet = pickLongestString(
+    record.snippet,
+    record.content,
+    record.text,
+    record.page_content,
+    record.pageContent,
+    record.chunk_content,
+    record.chunkContent,
+    record.chunk,
+    record.excerpt,
+    nestedDoc?.snippet,
+    nestedDoc?.content,
+    nestedDoc?.text,
+    nestedDoc?.page_content,
+    nestedDoc?.pageContent,
+    nestedDoc?.chunk_content,
+    nestedDoc?.chunkContent,
+    nestedDoc?.chunk,
+    nestedDoc?.excerpt
+  );
+  const previewUrl = normalizePreviewUrl(
+    pickString(
+      record.preview_url,
+      record.previewUrl,
+      record.file_url,
+      record.fileUrl,
+      record.view_url,
+      record.viewUrl,
+      record.download_url,
+      record.downloadUrl,
+      record.url,
+      nestedDoc?.preview_url,
+      nestedDoc?.previewUrl,
+      nestedDoc?.file_url,
+      nestedDoc?.fileUrl,
+      nestedDoc?.view_url,
+      nestedDoc?.viewUrl,
+      nestedDoc?.download_url,
+      nestedDoc?.downloadUrl,
+      nestedDoc?.url
+    )
+  );
+  if (!documentId && !rawTitle && !snippet && !previewUrl) return null;
   const title =
     rawTitle
       ? rawTitle
       : documentId || "参考资料";
-  return { document_id: documentId, title, snippet };
+  return {
+    document_id: documentId,
+    title,
+    snippet: snippet ? stripMarkdownSyntax(snippet) : "",
+    preview_url: previewUrl || undefined,
+  };
 }
 
 function normalizeReferences(value: unknown): AnswerReference[] {
-  if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
-  const refs: AnswerReference[] = [];
-  value.forEach((item) => {
+  const record = getRecord(value);
+  const arr = Array.isArray(value)
+    ? value
+    : pickArrayField(record, [
+        "items",
+        "references",
+        "documents",
+        "citations",
+        "sources",
+        "results",
+      ]) ?? [];
+  if (!Array.isArray(arr) || arr.length === 0) return [];
+  const refsByIdentity = new Map<string, AnswerReference>();
+  arr.forEach((item) => {
     const ref = normalizeReference(item);
     if (!ref) return;
-    const key = `${ref.document_id}|${ref.title}|${ref.snippet ?? ""}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    refs.push(ref);
+    const key = `${ref.document_id}|${ref.title}`;
+    const existing = refsByIdentity.get(key);
+    if (!existing) {
+      refsByIdentity.set(key, ref);
+      return;
+    }
+    const currentSnippet = ref.snippet ?? "";
+    const existingSnippet = existing.snippet ?? "";
+    const mergedRef = {
+      ...existing,
+      snippet: currentSnippet.length > existingSnippet.length ? currentSnippet : existing.snippet,
+      preview_url: existing.preview_url || ref.preview_url,
+    };
+    refsByIdentity.set(key, mergedRef);
   });
-  return refs;
+  return Array.from(refsByIdentity.values());
 }
 
-function mapConversationMessages(items: Array<Record<string, unknown>>): ChatMessage[] {
+function normalizeReasoningSteps(value: unknown): ReasoningStep[] {
+  const record = getRecord(value);
+  const source = Array.isArray(value)
+    ? value
+    : pickArrayField(record, ["steps", "events"]) ?? [];
+  return source
+    .map((item, index) => {
+      const record = getRecord(item);
+      if (typeof item === "string") {
+        const title = item.trim();
+        return title
+          ? {
+              id: `reasoning_${index}`,
+              title,
+              status: "done" as ReasoningStepStatus,
+            }
+          : null;
+      }
+      if (!record) return null;
+      const eventName = pickString(record.event, record.eventName, record.type).toLowerCase();
+      const title =
+        pickString(record.title, record.label, record.name) ||
+        (eventName ? PROGRESS_EVENT_LABELS[eventName] : "") ||
+        "处理进度";
+      const statusRaw = pickString(record.status).toLowerCase();
+      const status: ReasoningStepStatus =
+        statusRaw === "active" ||
+        statusRaw === "pending" ||
+        statusRaw === "done" ||
+        statusRaw === "error"
+          ? statusRaw
+          : inferStepStatus(eventName);
+      return {
+        id: pickString(record.id) || `reasoning_${index}`,
+        title,
+        detail: stripMarkdownSyntax(pickString(record.detail, record.message, record.text, record.content)),
+        status,
+      };
+    })
+    .filter((item): item is ReasoningStep => !!item && !!item.title);
+}
+
+function mapConversationMessages(
+  items: Array<Record<string, unknown>>,
+  conversationId: string
+): ChatMessage[] {
+  const refCachePrefix = `expert_refs:${REFERENCE_CACHE_VERSION}:${conversationId}:`;
+
+  const getCachedRefs = (seqNo: number): AnswerReference[] => {
+    try {
+      const raw = window.sessionStorage.getItem(`${refCachePrefix}${seqNo}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
   return items
     .map((it) => {
       const mid = typeof it.id === "string" ? it.id : `msg_${Math.random()}`;
@@ -267,20 +567,68 @@ function mapConversationMessages(items: Array<Record<string, unknown>>): ChatMes
           ? "ai"
           : "user";
       const content = typeof it.content === "string" ? it.content : "";
-      const references = normalizeReferences(
+      const seqNo =
+        typeof it.sequence_no === "number"
+          ? it.sequence_no
+          : typeof it.sequence_no === "string"
+            ? Number(it.sequence_no) || 0
+            : 0;
+      const apiReferences = normalizeReferences(
         it.references ??
           (typeof it.answer_log === "object" && it.answer_log
             ? (it.answer_log as Record<string, unknown>).references
             : undefined)
       );
-      return { id: mid, sender, content, references };
+      const answerLog =
+        typeof it.answer_log === "object" && it.answer_log
+          ? (it.answer_log as Record<string, unknown>)
+          : null;
+      const reasoningSteps = normalizeReasoningSteps(
+        it.reasoningSteps ??
+          it.reasoning_steps ??
+          it.multiHopSteps ??
+          it.multi_hop_steps ??
+          answerLog?.reasoningSteps ??
+          answerLog?.reasoning_steps ??
+          answerLog?.multiHopSteps ??
+          answerLog?.multi_hop_steps ??
+          answerLog?.events
+      );
+      // 合并 API 返回的引用和本地缓存的引用
+      const cachedRefs = sender === "ai" && seqNo > 0 ? getCachedRefs(seqNo) : [];
+      const references =
+        cachedRefs.length > 0
+          ? normalizeReferences([...apiReferences, ...cachedRefs])
+          : apiReferences;
+      if (sender === "ai" && references.length > 0) {
+        console.log(
+          `[mapMessages] AI消息 seq=${seqNo} 有 ${references.length} 篇引用 (API:${apiReferences.length}, 缓存:${cachedRefs.length})`
+        );
+      }
+      return { id: mid, sender, content, references, reasoningSteps };
     })
-    .filter((m) => !!m.content);
+    .filter((m) => !!m.content || (m.reasoningSteps?.length ?? 0) > 0);
+}
+
+function saveMessageReferences(
+  conversationId: string,
+  sequenceNo: number,
+  refs: AnswerReference[]
+) {
+  if (refs.length === 0) return;
+  try {
+    window.sessionStorage.setItem(
+      `expert_refs:${REFERENCE_CACHE_VERSION}:${conversationId}:${sequenceNo}`,
+      JSON.stringify(refs)
+    );
+  } catch {
+    // sessionStorage 可能已满，忽略
+  }
 }
 
 async function fetchConversationMessages(id: string) {
   const response = await fetchWithUserAutoRefresh(
-    `/api/conversations/${encodeURIComponent(id)}/messages`,
+    `/api/v1/chat/sessions/${encodeURIComponent(id)}/messages`,
     { method: "GET" }
   );
   const json = (await response.json().catch(() => null)) as
@@ -294,74 +642,201 @@ async function fetchConversationMessages(id: string) {
     throw new Error(json?.message || "获取消息失败");
   }
   const items = Array.isArray(json.data?.items) ? json.data.items : [];
-  return mapConversationMessages(items);
+  return mapConversationMessages(items, id);
 }
 
 function extractStreamContent(payload: unknown) {
-  const obj = payload as Record<string, unknown>;
-  const dataObj = (obj.data ?? null) as Record<string, unknown> | null;
+  const obj = getRecord(payload);
+  if (!obj) return typeof payload === "string" ? payload : "";
+  const dataObj = getDataRecord(payload);
   const answerObj =
-    dataObj && typeof dataObj.answer === "object"
-      ? (dataObj.answer as Record<string, unknown>)
-      : typeof obj.answer === "object"
-        ? (obj.answer as Record<string, unknown>)
-        : null;
-  const choices = dataObj && Array.isArray((dataObj as any).choices)
-    ? ((dataObj as any).choices as any[])
-    : Array.isArray((obj as any).choices)
-      ? ((obj as any).choices as any[])
+    getRecord(dataObj?.answer) ??
+    getRecord(obj.answer);
+  const choices = dataObj && Array.isArray(dataObj.choices)
+    ? (dataObj.choices as unknown[])
+    : Array.isArray(obj.choices)
+      ? (obj.choices as unknown[])
       : null;
   const deltaObj =
-    dataObj && typeof (dataObj as any).delta === "object"
-      ? ((dataObj as any).delta as Record<string, unknown>)
+    dataObj && typeof dataObj.delta === "object"
+      ? (dataObj.delta as Record<string, unknown>)
       : null;
+  const firstChoice = choices ? getRecord(choices[0]) : null;
+  const choiceDelta = getRecord(firstChoice?.delta);
+  const choiceMessage = getRecord(firstChoice?.message);
 
   return (
     (answerObj && typeof answerObj.content === "string"
       ? (answerObj.content as string)
       : null) ??
     (typeof obj.content === "string" ? (obj.content as string) : null) ??
+    (typeof obj.text === "string" ? (obj.text as string) : null) ??
     (typeof obj.delta === "string" ? (obj.delta as string) : null) ??
-    (dataObj && typeof (dataObj as any).content === "string"
-      ? ((dataObj as any).content as string)
+    (dataObj && typeof dataObj.content === "string"
+      ? (dataObj.content as string)
       : null) ??
-    (dataObj && typeof (dataObj as any).delta === "string"
-      ? ((dataObj as any).delta as string)
+    (dataObj && typeof dataObj.text === "string"
+      ? (dataObj.text as string)
+      : null) ??
+    (dataObj && typeof dataObj.delta === "string"
+      ? (dataObj.delta as string)
       : null) ??
     (deltaObj && typeof deltaObj.content === "string"
       ? (deltaObj.content as string)
       : null) ??
-    (choices &&
-    choices[0] &&
-    choices[0].delta &&
-    typeof choices[0].delta.content === "string"
-      ? (choices[0].delta.content as string)
+    (choiceDelta && typeof choiceDelta.content === "string"
+      ? (choiceDelta.content as string)
       : null) ??
-    (choices &&
-    choices[0] &&
-    choices[0].message &&
-    typeof choices[0].message.content === "string"
-      ? (choices[0].message.content as string)
+    (choiceMessage && typeof choiceMessage.content === "string"
+      ? (choiceMessage.content as string)
       : null) ??
-    (choices && choices[0] && typeof choices[0].text === "string"
-      ? (choices[0].text as string)
+    (firstChoice && typeof firstChoice.text === "string"
+      ? (firstChoice.text as string)
       : null) ??
     ""
   );
 }
 
 function extractReferences(payload: unknown) {
-  const obj = payload as Record<string, unknown>;
-  const dataObj = (obj.data ?? null) as Record<string, unknown> | null;
+  const obj = getRecord(payload);
+  if (!obj) return [];
+  const dataObj = getDataRecord(payload);
+  const answerObj =
+    getRecord(dataObj?.answer) ??
+    getRecord(obj.answer);
   const answerLog =
-    dataObj && typeof dataObj.answer_log === "object"
-      ? (dataObj.answer_log as Record<string, unknown>)
-      : typeof obj.answer_log === "object"
-        ? (obj.answer_log as Record<string, unknown>)
-        : null;
-  return normalizeReferences(
-    (dataObj && dataObj.references) ?? obj.references ?? answerLog?.references
+    getRecord(dataObj?.answer_log) ??
+    getRecord(obj.answer_log);
+
+  // 尝试所有可能的引用位置
+  const raw = answerObj?.references ??
+    dataObj?.references ??
+    obj.references ??
+    answerLog?.references ??
+    dataObj?.documents ??
+    obj.documents ??
+    dataObj?.sources ??
+    obj.sources ??
+    dataObj?.results ??
+    obj.results ??
+    dataObj?.citations ??
+    obj.citations ??
+    answerLog?.citations;
+
+  if (raw && (!Array.isArray(raw) || (Array.isArray(raw) && raw.length > 0))) {
+    if (typeof window !== "undefined") {
+      console.log("[extractReferences] 找到引用:", JSON.stringify(raw).slice(0, 200));
+    }
+  }
+
+  return normalizeReferences(raw);
+}
+
+function getRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
+}
+
+function getDataRecord(value: unknown) {
+  const record = getRecord(value);
+  const data = record?.data;
+  return data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+}
+
+function isProgressEvent(eventName: string) {
+  return !!eventName && eventName in PROGRESS_EVENT_LABELS;
+}
+
+function isReferenceEvent(eventName: string) {
+  return REFERENCE_EVENT_NAMES.has(eventName);
+}
+
+function isAnswerEvent(eventName: string) {
+  return ANSWER_EVENT_NAMES.has(eventName);
+}
+
+function summarizeQuestions(value: unknown) {
+  if (!Array.isArray(value)) return "";
+  const questions = value
+    .map((item) => {
+      if (typeof item === "string") return item.trim();
+      const record = getRecord(item);
+      return pickString(record?.question, record?.query, record?.title, record?.content);
+    })
+    .filter(Boolean)
+    .slice(0, 3);
+  if (questions.length === 0) return "";
+  return questions.join(" / ");
+}
+
+function extractProgressDetail(eventName: string, payload: unknown) {
+  if (typeof payload === "string") return stripMarkdownSyntax(payload);
+  const record = getRecord(payload);
+  const data = getDataRecord(payload);
+  const questions = summarizeQuestions(
+    record?.questions ??
+      record?.subQuestions ??
+      record?.sub_questions ??
+      data?.questions ??
+      data?.subQuestions ??
+      data?.sub_questions
   );
+  if (questions) return questions;
+
+  const refs = extractReferences(payload);
+  if ((eventName === "retrieval" || eventName === "retrieved" || eventName.startsWith("search")) && refs.length > 0) {
+    return `检索到 ${refs.length} 篇相关资料`;
+  }
+
+  return stripMarkdownSyntax(
+    pickString(
+      record?.question,
+      record?.query,
+      record?.sub_question,
+      record?.subQuestion,
+      record?.title,
+      record?.message,
+      record?.detail,
+      record?.text,
+      record?.content,
+      data?.question,
+      data?.query,
+      data?.sub_question,
+      data?.subQuestion,
+      data?.title,
+      data?.message,
+      data?.detail,
+      data?.text,
+      data?.content
+    )
+  );
+}
+
+function inferStepStatus(eventName: string): ReasoningStepStatus {
+  if (eventName === "error") return "error";
+  if (
+    eventName.includes("done") ||
+    eventName.includes("end") ||
+    eventName.includes("complete") ||
+    eventName === "retrieved" ||
+    eventName === "stop" ||
+    eventName === "cancelled"
+  ) {
+    return "done";
+  }
+  if (eventName === "queued") return "pending";
+  return "active";
+}
+
+function buildReasoningStep(
+  eventName: string,
+  payload: unknown
+): Omit<ReasoningStep, "id"> | null {
+  if (!isProgressEvent(eventName)) return null;
+  return {
+    title: PROGRESS_EVENT_LABELS[eventName] ?? "处理进度",
+    detail: extractProgressDetail(eventName, payload),
+    status: inferStepStatus(eventName),
+  };
 }
 
 function revealStepFor(content: string) {
@@ -374,6 +849,109 @@ function revealStepFor(content: string) {
 function wait(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
+
+function titleizeModelId(id: string) {
+  const raw = id.trim();
+  if (!raw) return "未知模型";
+  const normalized = raw.toLowerCase();
+  if (normalized.includes("deepseek")) return "DeepSeek";
+  if (normalized.includes("gpt")) return raw.toUpperCase().replace(/-/g, " ");
+  if (normalized.includes("qwen")) return "Qwen";
+  if (normalized.includes("glm")) return raw.toUpperCase().replace(/-/g, " ");
+  return raw
+    .split(/[-_:\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
+function normalizeLlmModel(item: unknown): LlmModelOption | null {
+  if (typeof item === "string") {
+    const id = item.trim();
+    if (!id) return null;
+    return { id, name: titleizeModelId(id), description: "可用模型" };
+  }
+
+  const record = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+  if (!record) return null;
+  const id =
+    (typeof record.id === "string" && record.id.trim()) ||
+    (typeof record.model === "string" && record.model.trim()) ||
+    (typeof record.name === "string" && record.name.trim()) ||
+    "";
+  if (!id) return null;
+
+  const name =
+    (typeof record.displayName === "string" && record.displayName.trim()) ||
+    (typeof record.display_name === "string" && record.display_name.trim()) ||
+    (typeof record.label === "string" && record.label.trim()) ||
+    (typeof record.name === "string" && record.name.trim()) ||
+    titleizeModelId(id);
+  const description =
+    (typeof record.description === "string" && record.description.trim()) ||
+    (typeof record.provider === "string" && record.provider.trim()) ||
+    (typeof record.type === "string" && record.type.trim()) ||
+    (record.isDefault || record.default ? "默认模型" : "可用模型");
+
+  return {
+    id,
+    name,
+    description,
+    isDefault: record.isDefault === true || record.default === true,
+  };
+}
+
+function normalizeLlmModels(payload: unknown) {
+  const record = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  const data =
+    record && record.data && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : null;
+  const source =
+    (record && Array.isArray(record.models) ? record.models : null) ??
+    (record && Array.isArray(record.items) ? record.items : null) ??
+    (data && Array.isArray(data.models) ? data.models : null) ??
+    (data && Array.isArray(data.items) ? data.items : null) ??
+    (Array.isArray(payload) ? payload : []);
+
+  const byId = new Map<string, LlmModelOption>();
+  source.forEach((item) => {
+    const model = normalizeLlmModel(item);
+    if (model) byId.set(model.id, model);
+  });
+  const models = Array.from(byId.values());
+  return models.length > 0 ? models : [FALLBACK_LLM_MODEL];
+}
+
+function readTaskInfo(payload: unknown) {
+  const record =
+    payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  const data =
+    record && record.data && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : null;
+  const taskId =
+    (typeof record?.taskId === "string" && record.taskId) ||
+    (typeof record?.task_id === "string" && record.task_id) ||
+    (typeof data?.taskId === "string" && data.taskId) ||
+    (typeof data?.task_id === "string" && data.task_id) ||
+    "";
+  const status =
+    (typeof record?.status === "string" && record.status) ||
+    (typeof data?.status === "string" && data.status) ||
+    "";
+  const code =
+    record && (typeof record.code === "number" || typeof record.code === "string")
+      ? record.code
+      : undefined;
+  const message = typeof record?.message === "string" ? record.message : "";
+  const requestId = typeof record?.request_id === "string" ? record.request_id : "";
+
+  return { taskId, status, code, message, requestId };
+}
+
+const ARCHIVE_FEATURE_ENABLED = false;
+const CONVERSATION_ACTIONS_ENABLED = true;
 
 export default function HomeClient({
   initialAuthParam,
@@ -393,7 +971,10 @@ export default function HomeClient({
   const [dsOpen, setDsOpen] = useState(false);
   const [webSearchOn, setWebSearchOn] = useState(true);
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>("fast");
-  const [model, setModel] = useState<ModelId>("deepseek");
+  const [model, setModel] = useState<ModelId>("");
+  const [llmModels, setLlmModels] = useState<LlmModelOption[]>([FALLBACK_LLM_MODEL]);
+  const [llmLoading, setLlmLoading] = useState(false);
+  const [llmError, setLlmError] = useState("");
   const [isAdmin, setIsAdmin] = useState(initialIsAdmin);
   const [isLoggedIn, setIsLoggedIn] = useState(initialIsAdmin || initialIsUser);
   const [displayName, setDisplayName] = useState(initialUserName || "用户");
@@ -417,6 +998,17 @@ export default function HomeClient({
   const dsWrapRef = useRef<HTMLDivElement | null>(null);
   const dsDropdownRef = useRef<HTMLDivElement | null>(null);
   const avatarWrapRef = useRef<HTMLDivElement | null>(null);
+
+  // 菜单打开时，让祖先 sidebar 的 overflow 变为 visible
+  useEffect(() => {
+    if (!avatarMenuOpen) return;
+    const sidebar = avatarWrapRef.current?.closest(`.${styles.sidebar}`) as HTMLElement | null;
+    if (!sidebar) return;
+    sidebar.style.overflow = "visible";
+    return () => {
+      sidebar.style.overflow = "";
+    };
+  }, [avatarMenuOpen]);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const convWrapRef = useRef<HTMLDivElement | null>(null);
   const convDropdownRef = useRef<HTMLDivElement | null>(null);
@@ -434,7 +1026,10 @@ export default function HomeClient({
   >({});
   const canSend = prompt.trim().length > 0;
   const userName = isAdmin ? "管理员" : displayName;
-  const dsLabel = thinkingMode === "deep" ? "DS 深度" : "DS 快速";
+  const selectedModel = llmModels.find((item) => item.id === model) ?? null;
+  const dsLabel = selectedModel
+    ? `${selectedModel.name} ${thinkingMode === "deep" ? "深度" : "快速"}`
+    : "模型选择";
   const canAdminLogin =
     adminUsername.trim().length > 0 && adminPassword.trim().length > 0;
   const userEmailTrim = userEmail.trim();
@@ -451,31 +1046,99 @@ export default function HomeClient({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatError, setChatError] = useState("");
   const [chatSending, setChatSending] = useState(false);
+  const [activeChatTaskId, setActiveChatTaskId] = useState("");
   const [convOpen, setConvOpen] = useState(false);
   const [convLoading, setConvLoading] = useState(false);
   const [convError, setConvError] = useState("");
-  const [conversations, setConversations] = useState<
-    Array<{
-      id: string;
-      title: string;
-      status: string;
-      last_message_at: string | null;
-      updated_at: string;
-    }>
-  >([]);
+  const [conversations, setConversations] = useState<ConversationListItem[]>([]);
+  const [pinnedConversationIds, setPinnedConversationIds] = useState<string[]>([]);
+  const [conversationActionMenuId, setConversationActionMenuId] = useState("");
+  const [conversationActionMenuStyle, setConversationActionMenuStyle] = useState<
+    Record<string, string | number>
+  >({});
+  const [conversationActionBusyId, setConversationActionBusyId] = useState("");
+  const [renamingConversationId, setRenamingConversationId] = useState("");
+  const [renameConversationDraft, setRenameConversationDraft] = useState("");
+  const [chatSidebarOpen, setChatSidebarOpen] = useState(true);
+  const [chatSidebarQuery, setChatSidebarQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveQuery, setArchiveQuery] = useState("");
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [archiveError, setArchiveError] = useState("");
+  const [archivedConversations, setArchivedConversations] = useState<ConversationListItem[]>([]);
+  const [recentOpen, setRecentOpen] = useState(true);
   const [kbOpen, setKbOpen] = useState(false);
   const [kbLoading, setKbLoading] = useState(false);
   const [kbError, setKbError] = useState("");
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
   const [selectedKnowledgeBase, setSelectedKnowledgeBase] =
     useState<KnowledgeBase | null>(null);
+  const [billingPlanLabel, setBillingPlanLabel] = useState("");
   const [referenceDialog, setReferenceDialog] = useState<{
     references: AnswerReference[];
     index: number;
   } | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const chatCancelRequestedRef = useRef(false);
 
-  const canChatSend = canSend && !chatSending;
   const chatActive = messages.length > 0 || chatSending;
+  const orderedConversations = useMemo(() => {
+    if (pinnedConversationIds.length === 0) return conversations;
+    const orderMap = new Map<string, number>();
+    pinnedConversationIds.forEach((id, index) => orderMap.set(id, index));
+    const pinned = conversations
+      .filter((c) => orderMap.has(c.id))
+      .sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
+    const normal = conversations.filter((c) => !orderMap.has(c.id));
+    return [...pinned, ...normal];
+  }, [conversations, pinnedConversationIds]);
+  const visibleConversations = useMemo(() => {
+    const q = chatSidebarQuery.trim().toLowerCase();
+    if (!q) return orderedConversations;
+    return orderedConversations.filter((c) => (c.title || "").toLowerCase().includes(q));
+  }, [chatSidebarQuery, orderedConversations]);
+
+  const searchFilteredConversations = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return orderedConversations;
+    return orderedConversations.filter((c) => (c.title || "").toLowerCase().includes(q));
+  }, [searchQuery, orderedConversations]);
+  const archiveFilteredConversations = useMemo(() => {
+    const q = archiveQuery.trim().toLowerCase();
+    if (!q) return archivedConversations;
+    return archivedConversations.filter((c) => (c.title || "").toLowerCase().includes(q));
+  }, [archiveQuery, archivedConversations]);
+
+  const searchGroupedConversations = useMemo(() => {
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const yesterdayStart = new Date(todayStart.getTime() - 86400000);
+    const thirtyDaysAgo = new Date(todayStart.getTime() - 30 * 86400000);
+
+    const groups: { label: string; items: typeof conversations }[] = [
+      { label: "今天", items: [] },
+      { label: "昨天", items: [] },
+      { label: "前 30 天", items: [] },
+    ];
+
+    for (const c of searchFilteredConversations) {
+      const dateStr = c.last_message_at ?? c.updated_at ?? "";
+      const date = new Date(dateStr);
+      if (Number.isNaN(date.getTime())) {
+        groups[2].items.push(c);
+      } else if (date >= todayStart) {
+        groups[0].items.push(c);
+      } else if (date >= yesterdayStart) {
+        groups[1].items.push(c);
+      } else if (date >= thirtyDaysAgo) {
+        groups[2].items.push(c);
+      }
+    }
+
+    return groups.filter((g) => g.items.length > 0);
+  }, [searchFilteredConversations]);
   const chatTurns = useMemo(() => {
     const turns: Array<{ id: string; question: string; answers: ChatMessage[] }> = [];
     let current: { id: string; question: string; answers: ChatMessage[] } | null = null;
@@ -524,6 +1187,116 @@ export default function HomeClient({
   }, [router]);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (window.matchMedia("(max-width: 860px)").matches) setChatSidebarOpen(false);
+  }, []);
+
+  const chatSidebarSearchRef = useRef<HTMLInputElement | null>(null);
+
+  const startNewChat = useCallback(() => {
+    setConversationId(null);
+    setMessages([]);
+    setChatError("");
+    setPrompt("");
+    closeConversations();
+  }, [closeConversations]);
+
+  const maybeCloseChatSidebarOnMobile = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (window.matchMedia("(max-width: 860px)").matches) setChatSidebarOpen(false);
+  }, []);
+
+  const toggleConversationActionMenu = useCallback(
+    (id: string, trigger: HTMLButtonElement) => {
+      setConversationActionMenuId((prev) => {
+        if (prev === id) return "";
+        const rect = trigger.getBoundingClientRect();
+        const sidebarRect = trigger.closest("aside")?.getBoundingClientRect();
+	        const menuWidth = 150;
+	        const menuHeight = 44 * 3;
+        const edge = 8;
+        let left = (sidebarRect?.right ?? rect.right) + 10;
+        if (left + menuWidth > window.innerWidth - edge) {
+          left = rect.left - menuWidth - 10;
+        }
+        const top = Math.min(
+          Math.max(edge, rect.top - 2),
+          window.innerHeight - menuHeight - edge
+        );
+        setConversationActionMenuStyle({
+          left: `${Math.max(edge, left)}px`,
+          top: `${top}px`,
+        });
+        return id;
+      });
+    },
+    []
+	  );
+
+	  const startRenameConversation = (id: string) => {
+	    const item = conversations.find((conversation) => conversation.id === id);
+	    if (!item) return;
+	    setRenamingConversationId(id);
+	    setRenameConversationDraft(item.title);
+	    setConversationActionMenuId("");
+	  };
+
+	  const cancelRenameConversation = () => {
+	    setRenamingConversationId("");
+	    setRenameConversationDraft("");
+	  };
+
+	  const submitRenameConversation = () => {
+	    const title = renameConversationDraft.trim();
+	    if (!renamingConversationId || !title) {
+	      cancelRenameConversation();
+	      return;
+	    }
+	    setConversations((prev) =>
+	      prev.map((item) =>
+	        item.id === renamingConversationId
+	          ? { ...item, title, updated_at: new Date().toISOString() }
+	          : item
+	      )
+	    );
+	    setRenamingConversationId("");
+	    setRenameConversationDraft("");
+	    setUserToast("已重命名对话（本地预览）");
+	  };
+
+	  const togglePinConversationLocal = (id: string) => {
+	    if (!id) return;
+	    setPinnedConversationIds((prev) => {
+	      if (prev.includes(id)) return prev.filter((item) => item !== id);
+	      return [id, ...prev];
+	    });
+	    setConversationActionMenuId("");
+	    setUserToast(pinnedConversationIds.includes(id) ? "已取消置顶（本地预览）" : "已置顶对话（本地预览）");
+	  };
+
+	  const deleteConversationLocal = (id: string) => {
+	    if (!id) return;
+	    if (!window.confirm("确认删除这个对话吗？当前仅从前端列表移除。")) return;
+	    setConversations((prev) => prev.filter((item) => item.id !== id));
+	    setArchivedConversations((prev) => prev.filter((item) => item.id !== id));
+	    setPinnedConversationIds((prev) => prev.filter((item) => item !== id));
+	    setConversationActionMenuId("");
+	    if (conversationId === id) {
+	      setConversationId(null);
+	      setMessages([]);
+	    }
+	    setUserToast("已删除对话（本地预览）");
+	  };
+
+	  const openChatSidebarAnd = useCallback(
+    (afterOpen?: () => void) => {
+      setChatSidebarOpen(true);
+      window.setTimeout(() => afterOpen?.(), 0);
+    },
+    []
+  );
+
+  useEffect(() => {
     if (!userToast) return;
     const timer = window.setTimeout(() => setUserToast(""), 2000);
     return () => window.clearTimeout(timer);
@@ -540,59 +1313,39 @@ export default function HomeClient({
   const handleLogout = useCallback(() => {
     setIsLoggedIn(false);
     setIsAdmin(false);
+    setDisplayName("用户");
+    setBillingPlanLabel("");
     setAvatarMenuOpen(false);
     setConversationId(null);
     setMessages([]);
     setChatError("");
     setChatSending(false);
+    setArchiveOpen(false);
+    setArchiveQuery("");
+    setArchiveError("");
+    setArchivedConversations([]);
     closeConversations();
     closeKnowledgeBases();
     closeAuth();
     setDsOpen(false);
-    const url = isAdmin ? "/api/admin/auth/logout" : "/api/auth/logout";
+    const url = "/api/v1/auth/logout";
     fetch(url, { method: "POST" }).catch(() => {});
     clearLocalApiCache();
     router.refresh();
   }, [closeAuth, closeConversations, closeKnowledgeBases, isAdmin, router]);
 
   useEffect(() => {
-    if (!isLoggedIn || isAdmin) return;
-
-    const controller = new AbortController();
-    (async () => {
-      try {
-        const response = await fetchWithUserAutoRefresh("/api/auth/me", {
-          method: "GET",
-          signal: controller.signal,
-        });
-        if (!response.ok) {
-          if (response.status === 401) handleLogout();
-          return;
-        }
-        const json = (await response.json().catch(() => null)) as
-          | {
-              code: number;
-              data?: { user?: { nickname?: string; email?: string } };
-            }
-          | null;
-        if (!json || json.code !== 0) return;
-        const nickname =
-          typeof json.data?.user?.nickname === "string"
-            ? json.data.user.nickname.trim()
-            : "";
-        const email =
-          typeof json.data?.user?.email === "string"
-            ? json.data.user.email.trim()
-            : "";
-        const nextName = nickname || email;
-        if (nextName) setDisplayName(nextName);
-      } catch {
-        // ignore
-      }
-    })();
-
-    return () => controller.abort();
-  }, [handleLogout, isLoggedIn, isAdmin]);
+    if (!isLoggedIn) {
+      setBillingPlanLabel("");
+      return;
+    }
+    if (isAdmin) {
+      setBillingPlanLabel("Admin");
+      return;
+    }
+    // 当前版本仅保留对话与文档上传能力，暂不请求订阅/账单接口
+    setBillingPlanLabel("User");
+  }, [isLoggedIn, isAdmin]);
 
   useEffect(() => {
     if (!chatScrollRef.current) return;
@@ -602,7 +1355,7 @@ export default function HomeClient({
   const ensureConversation = async (firstMessage: string) => {
     if (conversationId) return conversationId;
     const title = firstMessage.slice(0, 18);
-    const response = await fetchWithUserAutoRefresh("/api/conversations", {
+    const response = await fetchWithUserAutoRefresh("/api/v1/chat/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title }),
@@ -647,35 +1400,81 @@ export default function HomeClient({
     setPrompt("");
     setChatSending(true);
 
+    const initialMsgCount = messages.length;
+
     const localUserId = `local_user_${Date.now()}`;
     setMessages((prev) => [...prev, { id: localUserId, sender: "user", content: text }]);
+    chatCancelRequestedRef.current = false;
+    const abortController = new AbortController();
+    chatAbortRef.current = abortController;
 
     try {
       const convId = await ensureConversation(text);
-      const knowledgePayload = selectedKnowledgeBase
-        ? {
-            knowledge_base_scope: selectedKnowledgeBase.scope ?? "",
-            knowledge_base_id: selectedKnowledgeBase.id,
-          }
-        : { knowledge_base_scope: "" };
+      const knowledgeBaseIds = selectedKnowledgeBase?.id
+        ? [selectedKnowledgeBase.id]
+        : [];
       setSelectedKnowledgeBase(null);
       setKbOpen(false);
-      // 默认走流式 SSE；失败再降级到非流式
+      const chatPayload = {
+        sessionId: convId,
+        question: text,
+        knowledgeBaseIds: knowledgeBaseIds.length > 0 ? knowledgeBaseIds : undefined,
+        llmModel: model || undefined,
+        queryRewrite: thinkingMode === "deep",
+      };
+      // 新版异步任务流：先创建 task，再订阅 task events
       const aiId = `local_ai_${Date.now()}`;
-      setMessages((prev) => [...prev, { id: aiId, sender: "ai", content: "" }]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: aiId,
+          sender: "ai",
+          content: "",
+          reasoningSteps: [
+            {
+              id: `${aiId}_prepare`,
+              title: "准备处理",
+              detail: thinkingMode === "deep" ? "将尝试拆解复杂问题并检索资料" : "",
+              status: "active",
+            },
+          ],
+        },
+      ]);
 
-      const streamResponse = await fetchWithUserAutoRefresh(
-        "/api/chat/completions/stream",
+      const taskResponse = await fetchWithUserAutoRefresh(
+        "/api/v1/chat/tasks",
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            conversation_id: convId,
-            message: text,
-            ...knowledgePayload,
-          }),
+          body: JSON.stringify(chatPayload),
+          signal: abortController.signal,
         }
       );
+      const taskJson = (await taskResponse.json().catch(() => null)) as unknown;
+      const taskInfo = readTaskInfo(taskJson);
+      if (
+        !taskResponse.ok ||
+        (taskInfo.code !== undefined && taskInfo.code !== 0 && taskInfo.code !== "0") ||
+        !taskInfo.taskId
+      ) {
+        const rid = taskInfo.requestId ? `（req ${taskInfo.requestId}）` : "";
+        setChatError(`${taskInfo.message || "创建任务失败"}${rid}`);
+        setMessages((prev) => prev.filter((m) => m.id !== aiId));
+        return;
+      }
+
+      setActiveChatTaskId(taskInfo.taskId);
+      const streamResponse = await fetchWithUserAutoRefresh(
+        `/api/v1/chat/tasks/${encodeURIComponent(taskInfo.taskId)}/events`,
+        {
+          method: "GET",
+          headers: { Accept: "text/event-stream" },
+          cache: "no-store",
+          signal: abortController.signal,
+        }
+      );
+
+      console.log("[sendChat] events 订阅状态:", streamResponse);
 
       if (streamResponse.ok && streamResponse.body) {
         const reader = streamResponse.body.getReader();
@@ -684,6 +1483,7 @@ export default function HomeClient({
         let done = false;
         let aggregated = "";
         let streamReferences: AnswerReference[] = [];
+        let stepSeq = 0;
 
         const applyContent = (content: string) => {
           setMessages((prev) => {
@@ -723,11 +1523,58 @@ export default function HomeClient({
           if (nextRefs.length === 0) return;
           const merged = normalizeReferences([...streamReferences, ...nextRefs]);
           streamReferences = merged;
+          console.log("[applyReferences] 当前引用总数:", merged.length);
           setMessages((prev) => {
             const index = prev.findIndex((m) => m.id === aiId);
             if (index < 0) return prev;
             const next = prev.slice();
             next[index] = { ...next[index], references: merged };
+            return next;
+          });
+        };
+
+        const applyReasoningStep = (step: Omit<ReasoningStep, "id"> | null) => {
+          if (!step) return;
+          const nextStep: ReasoningStep = {
+            ...step,
+            id: `${aiId}_step_${++stepSeq}`,
+          };
+          setMessages((prev) => {
+            const index = prev.findIndex((m) => m.id === aiId);
+            if (index < 0) return prev;
+            const next = prev.slice();
+            const currentSteps = next[index].reasoningSteps ?? [];
+            const stepKey = `${nextStep.title}|${nextStep.detail ?? ""}`;
+            const existingIndex = currentSteps.findIndex(
+              (item) => `${item.title}|${item.detail ?? ""}` === stepKey
+            );
+            const closedSteps = currentSteps.map((item) =>
+              item.status === "active" && nextStep.status !== "pending"
+                ? { ...item, status: "done" as ReasoningStepStatus }
+                : item
+            );
+            const reasoningSteps =
+              existingIndex >= 0
+                ? closedSteps.map((item, itemIndex) =>
+                    itemIndex === existingIndex ? { ...item, ...nextStep, id: item.id } : item
+                  )
+                : [...closedSteps, nextStep].slice(-8);
+            next[index] = { ...next[index], reasoningSteps };
+            return next;
+          });
+        };
+
+        const finishReasoningSteps = () => {
+          setMessages((prev) => {
+            const index = prev.findIndex((m) => m.id === aiId);
+            if (index < 0) return prev;
+            const next = prev.slice();
+            const reasoningSteps = (next[index].reasoningSteps ?? []).map((item) =>
+              item.status === "active" || item.status === "pending"
+                ? { ...item, status: "done" as ReasoningStepStatus }
+                : item
+            );
+            next[index] = { ...next[index], reasoningSteps };
             return next;
           });
         };
@@ -744,27 +1591,50 @@ export default function HomeClient({
           if (!data) return;
           if (data === "[DONE]") {
             done = true;
+            finishReasoningSteps();
             return;
+          }
+          if (eventName === "stop" || eventName === "cancelled") {
+            applyReasoningStep(buildReasoningStep(eventName, null));
+            done = true;
+            finishReasoningSteps();
+            return;
+          }
+          if (eventName === "error" && !data) {
+            throw new Error("发送失败");
           }
 
           let payload: unknown = null;
           try {
             payload = JSON.parse(data);
           } catch {
-            if (eventName !== "citation") await applyDelta(data);
+            if (eventName === "error") throw new Error(data || "发送失败");
+            const progressStep = buildReasoningStep(eventName, data);
+            if (progressStep) {
+              applyReasoningStep(progressStep);
+              return;
+            }
+            if (isAnswerEvent(eventName) && !isReferenceEvent(eventName)) await applyDelta(data);
             return;
           }
 
-          const obj = payload as Record<string, unknown>;
-          if (eventName === "citation") {
-            const ref = normalizeReference(payload);
-            if (ref) applyReferences([ref]);
-            return;
-          }
+          const obj = getRecord(payload) ?? {};
           if (eventName === "error") {
             const errorMessage =
               typeof obj.message === "string" ? obj.message : "发送失败";
             throw new Error(errorMessage);
+          }
+          if (eventName === "citation") {
+            const refs = extractReferences(payload);
+            const ref = refs.length > 0 ? null : normalizeReference(payload);
+            if (refs.length > 0 || ref) {
+              console.log("[citation] 收到引用:", JSON.stringify(ref ?? refs[0]).slice(0, 200));
+              applyReferences(refs.length > 0 ? refs : [ref as AnswerReference]);
+            } else {
+              console.log("[citation] 无法解析引用:", JSON.stringify(payload).slice(0, 200));
+            }
+            applyReasoningStep(buildReasoningStep(eventName, payload));
+            return;
           }
           const code = typeof obj.code === "number" ? obj.code : 0;
           const message = typeof obj.message === "string" ? obj.message : "";
@@ -774,8 +1644,11 @@ export default function HomeClient({
             throw new Error(`${message || "发送失败"}${rid}`);
           }
 
-          applyReferences(extractReferences(payload));
-          await applyDelta(extractStreamContent(payload));
+          const nextRefs = extractReferences(payload);
+          applyReferences(nextRefs);
+          applyReasoningStep(buildReasoningStep(eventName, payload));
+          if (isReferenceEvent(eventName) || isProgressEvent(eventName)) return;
+          if (isAnswerEvent(eventName)) await applyDelta(extractStreamContent(payload));
         };
 
         while (!done) {
@@ -795,6 +1668,15 @@ export default function HomeClient({
 
         buffer += decoder.decode();
         if (!done && buffer.trim()) await processRawEvent(buffer);
+        finishReasoningSteps();
+
+        // 保存 stream 中收集的参考资料到 sessionStorage
+        if (streamReferences.length > 0) {
+          console.log("[stream完成] 保存引用到缓存, 数量:", streamReferences.length);
+          saveMessageReferences(convId, initialMsgCount + 2, streamReferences);
+        } else {
+          console.log("[stream完成] 未收到任何引用资料");
+        }
 
         if (!aggregated.trim()) {
           const freshMessages = await fetchConversationMessages(convId).catch(() => []);
@@ -816,126 +1698,38 @@ export default function HomeClient({
         return;
       }
 
-      // fallback non-stream
-      const response = await fetchWithUserAutoRefresh("/api/chat/completions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          conversation_id: convId,
-          message: text,
-          ...knowledgePayload,
-        }),
-      });
-
-      const json = (await response.json().catch(() => null)) as
-        | {
-            code: number;
-            message?: string;
-            request_id?: string;
-            data?: {
-              answer?: { content?: string; id?: string };
-              references?: AnswerReference[];
-              answer_log?: { references?: AnswerReference[] };
-            };
-          }
+      const json = (await streamResponse.json().catch(() => null)) as
+        | { code?: number | string; message?: string; request_id?: string }
         | null;
-
-      if (!response.ok || !json || json.code !== 0) {
-        const rid = json?.request_id ? `（req ${json.request_id}）` : "";
-        setChatError(`${json?.message || "发送失败"}${rid}`);
-        setMessages((prev) => prev.filter((m) => m.id !== aiId));
+      const rid = json?.request_id ? `（req ${json.request_id}）` : "";
+      setChatError(`${json?.message || "发送失败"}${rid}`);
+      setMessages((prev) => prev.filter((m) => m.id !== aiId));
+    } catch (e) {
+      if (chatCancelRequestedRef.current || (e as Error)?.name === "AbortError") {
         return;
       }
-
-      const content =
-        typeof json.data?.answer?.content === "string" ? json.data.answer.content : "";
-      const id = typeof json.data?.answer?.id === "string" ? json.data.answer.id : "";
-      const references = extractReferences(json);
-      if (content) {
-        setMessages((prev) => {
-          const index = prev.findIndex((m) => m.id === aiId);
-          if (index < 0) {
-            return [...prev, { id: id || aiId, sender: "ai", content: "", references }];
-          }
-          const next = prev.slice();
-          next[index] = { ...next[index], content: "", id: id || aiId, references };
-          return next;
-        });
-        const finalId = id || aiId;
-        const step = revealStepFor(content);
-        for (let index = step; index < content.length; index += step) {
-          const visible = content.slice(0, index);
-          setMessages((prev) => {
-            const messageIndex = prev.findIndex((m) => m.id === finalId || m.id === aiId);
-            if (messageIndex < 0) return prev;
-            const next = prev.slice();
-            next[messageIndex] = { ...next[messageIndex], content: visible };
-            return next;
-          });
-          await wait(8);
-        }
-        setMessages((prev) => {
-          const messageIndex = prev.findIndex((m) => m.id === finalId || m.id === aiId);
-          if (messageIndex < 0) return prev;
-          const next = prev.slice();
-          next[messageIndex] = { ...next[messageIndex], content };
-          return next;
-        });
-        setConversations((prev) =>
-          prev.map((item) =>
-            item.id === convId
-              ? {
-                  ...item,
-                  last_message_at: new Date().toISOString(),
-                  updated_at: new Date().toISOString(),
-                }
-              : item
-          )
-        );
-      } else {
-        setMessages((prev) => prev.filter((m) => m.id !== aiId));
-      }
-    } catch (e) {
       setChatError((e as Error)?.message || "网络错误，请稍后重试");
     } finally {
+      chatAbortRef.current = null;
+      chatCancelRequestedRef.current = false;
+      setActiveChatTaskId("");
       setChatSending(false);
     }
   };
 
-  const handleGoogleAuth = async () => {
-    setUserAuthError("");
-    if (googleAuthLoading) return;
-
-    try {
-      setGoogleAuthLoading(true);
-      const response = await fetch("/api/auth/oauth/google", { method: "GET" });
-      const json = (await response.json().catch(() => null)) as
-        | { code: number; message?: string; data?: { auth_url?: string } }
-        | null;
-
-      if (!response.ok || !json || json.code !== 0) {
-        setUserAuthError(json?.message || "获取 Google 登录链接失败");
-        return;
-      }
-
-      const authUrl =
-        typeof json.data?.auth_url === "string" ? json.data.auth_url : "";
-      if (!authUrl) {
-        setUserAuthError("获取 Google 登录链接失败");
-        return;
-      }
-
-      if (authUrl.includes("%3CCHANGE_ME%3E") || authUrl.includes("<CHANGE_ME>")) {
-        setUserAuthError("后端未配置 Google OAuth（client_id 还是 <CHANGE_ME>）");
-        return;
-      }
-
-      window.location.href = authUrl;
-    } catch {
-      setUserAuthError("网络错误，请稍后重试");
-    } finally {
-      setGoogleAuthLoading(false);
+  const cancelChat = () => {
+    const taskId = activeChatTaskId;
+    chatCancelRequestedRef.current = true;
+    if (taskId) {
+      void fetchWithUserAutoRefresh(`/api/v1/chat/tasks/${encodeURIComponent(taskId)}/cancel`, {
+        method: "POST",
+      });
     }
+    chatAbortRef.current?.abort();
+  };
+
+  const handleGoogleAuth = async () => {
+    setUserAuthError("当前后端接口未开放 Google 登录");
   };
 
   const handleUserAuth = async () => {
@@ -952,11 +1746,15 @@ export default function HomeClient({
     }
 
     const endpoint =
-      userAuthMode === "login" ? "/api/auth/login" : "/api/auth/register";
+      userAuthMode === "login" ? "/api/v1/auth/login" : "/api/v1/auth/register";
     const payload =
       userAuthMode === "login"
         ? { email: userEmailTrim, password: userPasswordTrim }
-        : { email: userEmailTrim, password: userPasswordTrim, nickname: userNicknameTrim };
+        : {
+            email: userEmailTrim,
+            password: userPasswordTrim,
+            name: userNicknameTrim || userEmailTrim.split("@")[0] || "user",
+          };
 
     try {
       const response = await fetch(endpoint, {
@@ -979,6 +1777,7 @@ export default function HomeClient({
 
       setIsAdmin(false);
       setIsLoggedIn(true);
+      document.cookie = "ima_admin_auth=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
       clearLocalApiCache();
 
       if (userAuthMode === "register") {
@@ -1015,10 +1814,10 @@ export default function HomeClient({
     if (!canAdminLogin) return;
 
     try {
-      const response = await fetch("/api/admin/auth/login", {
+      const response = await fetch("/api/v1/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: adminUsername, password: adminPassword }),
+        body: JSON.stringify({ email: adminUsername, password: adminPassword, admin: true }),
       });
       const json = (await response.json().catch(() => null)) as
         | {
@@ -1035,6 +1834,7 @@ export default function HomeClient({
 
       setIsAdmin(true);
       setIsLoggedIn(true);
+      document.cookie = "ima_admin_auth=1; path=/; SameSite=Lax";
       clearLocalApiCache();
       const nicknameFromApi =
         typeof json.data?.user?.nickname === "string"
@@ -1156,7 +1956,8 @@ export default function HomeClient({
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
-      if (target && avatarWrapRef.current?.contains(target)) return;
+      if (!target) return;
+      if (avatarWrapRef.current?.contains(target)) return;
       setAvatarMenuOpen(false);
     };
 
@@ -1318,9 +2119,14 @@ export default function HomeClient({
     setConvLoading(true);
     setConvError("");
     try {
-      const response = await fetchWithUserAutoRefresh("/api/conversations", {
+      const response = await fetchWithUserAutoRefresh("/api/v1/chat/sessions", {
         method: "GET",
       });
+      if (response.status === 401 || response.status === 403) {
+        setConvError("登录已过期，请重新登录");
+        handleLogout();
+        return;
+      }
       const json = (await response.json().catch(() => null)) as
         | {
             code: number;
@@ -1365,13 +2171,109 @@ export default function HomeClient({
     }
   };
 
+  const loadArchivedConversations = async () => {
+    if (!ARCHIVE_FEATURE_ENABLED) {
+      setArchiveError("当前后端版本暂不支持归档功能");
+      setArchivedConversations([]);
+      return;
+    }
+    if (!isLoggedIn) return;
+    if (archiveLoading) return;
+    setArchiveLoading(true);
+    setArchiveError("");
+    try {
+      const response = await fetchWithUserAutoRefresh("/api/v1/chat/sessions?status=archived", {
+        method: "GET",
+      });
+      if (response.status === 401 || response.status === 403) {
+        setArchiveError("登录已过期，请重新登录");
+        handleLogout();
+        return;
+      }
+      const json = (await response.json().catch(() => null)) as
+        | {
+            code: number;
+            message?: string;
+            data?: { items?: Array<Record<string, unknown>> };
+          }
+        | null;
+      if (!response.ok || !json || json.code !== 0) {
+        setArchiveError(json?.message || "获取归档对话失败");
+        return;
+      }
+      const items = Array.isArray(json.data?.items) ? json.data?.items : [];
+      const mapped = items
+        .map((it) => {
+          const id = typeof it.id === "string" ? it.id : "";
+          const title = typeof it.title === "string" ? it.title : "未命名对话";
+          const status = typeof it.status === "string" ? it.status : "archived";
+          const lastRaw =
+            typeof it.last_message_at === "string" || it.last_message_at === null
+              ? (it.last_message_at as string | null)
+              : null;
+          const last =
+            typeof lastRaw === "string" && lastRaw.startsWith("0001-")
+              ? null
+              : lastRaw;
+          const updatedAt = typeof it.updated_at === "string" ? it.updated_at : "";
+          return { id, title, status, last_message_at: last, updated_at: updatedAt };
+        })
+        .filter((it) => !!it.id)
+        .sort((a, b) => {
+          const left = new Date(b.last_message_at ?? b.updated_at).getTime();
+          const right = new Date(a.last_message_at ?? a.updated_at).getTime();
+          return left - right;
+        });
+      setArchivedConversations(mapped);
+    } catch {
+      setArchiveError("网络错误，请稍后重试");
+    } finally {
+      setArchiveLoading(false);
+    }
+  };
+
+  const loadConversationsIfNeeded = () => {
+    if (!isLoggedIn) return;
+    if (conversations.length > 0) return;
+    if (convLoading) return;
+    void loadConversations();
+  };
+
+  const loadLlmModels = async () => {
+    if (!isLoggedIn) return;
+    if (llmLoading) return;
+    setLlmLoading(true);
+    setLlmError("");
+    try {
+      const response = await fetchWithUserAutoRefresh("/api/v1/models/llm", {
+        method: "GET",
+      });
+      const json = (await response.json().catch(() => null)) as unknown;
+      if (!response.ok || !json) {
+        setLlmError("获取模型失败");
+        return;
+      }
+
+      const models = normalizeLlmModels(json);
+      setLlmModels(models);
+      setModel((current) => {
+        if (models.some((item) => item.id === current)) return current;
+        return models.find((item) => item.isDefault)?.id ?? models[0]?.id ?? FALLBACK_LLM_MODEL.id;
+      });
+    } catch {
+      setLlmError("网络错误，请稍后重试");
+    } finally {
+      setLlmLoading(false);
+    }
+  };
+
   const loadKnowledgeBases = async () => {
     if (!isLoggedIn) return;
     if (kbLoading) return;
     setKbLoading(true);
     setKbError("");
     try {
-      const response = await fetchWithUserAutoRefresh("/api/knowledge-bases", {
+      const response = await fetchWithUserAutoRefresh("/api/v1/knowledge-bases", {
         method: "GET",
       });
       const json = (await response.json().catch(() => null)) as
@@ -1434,311 +2336,539 @@ export default function HomeClient({
     void openConversation(initialConversationId);
   }, [initialConversationId, isLoggedIn]);
 
+  useEffect(() => {
+    if (!chatSidebarOpen) return;
+    if (!isLoggedIn) return;
+    if (conversations.length > 0) return;
+    void loadConversations();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatSidebarOpen, isLoggedIn]);
+
+  useEffect(() => {
+    if (!conversationActionMenuId) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (target.closest("[data-conversation-action-wrap]")) return;
+      setConversationActionMenuId("");
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setConversationActionMenuId("");
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [conversationActionMenuId]);
+
+  useEffect(() => {
+    if (!conversationActionMenuId) return;
+    const close = () => setConversationActionMenuId("");
+    window.addEventListener("resize", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("resize", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [conversationActionMenuId]);
+
   const archiveConversation = async (id: string) => {
+    void id;
+    setConversationActionMenuId("");
+    setUserToast("当前接口清单未开放归档功能");
+  };
+
+  const pinConversation = async (id: string) => {
     if (!id) return;
     if (!isLoggedIn) return;
-    try {
-      const response = await fetchWithUserAutoRefresh(
-        `/api/conversations/${encodeURIComponent(id)}/archive`,
-        { method: "PATCH" }
-      );
-      const json = (await response.json().catch(() => null)) as
-        | { code: number; message?: string }
-        | null;
-      if (!response.ok || !json || json.code !== 0) {
-        setConvError(json?.message || "归档失败");
-        return;
-      }
-      setConversations((prev) => prev.filter((c) => c.id !== id));
-      if (conversationId === id) {
-        setConversationId(null);
-        setMessages([]);
-      }
-    } catch {
-      setConvError("网络错误，请稍后重试");
+    if (conversationActionBusyId) return;
+    setConversationActionBusyId(id);
+    setConversationActionMenuId("");
+    setPinnedConversationIds((prev) => [id, ...prev.filter((item) => item !== id)]);
+    setUserToast("已置顶对话");
+    setConversationActionBusyId("");
+  };
+
+  const deleteConversation = async (id: string) => {
+    if (!id) return;
+    if (!isLoggedIn) return;
+    if (conversationActionBusyId) return;
+    if (!window.confirm("确认删除这个对话吗？删除后不可恢复。")) return;
+    setConversationActionBusyId(id);
+    setConversationActionMenuId("");
+    setConversations((prev) => prev.filter((c) => c.id !== id));
+    setArchivedConversations((prev) => prev.filter((c) => c.id !== id));
+    setPinnedConversationIds((prev) => prev.filter((item) => item !== id));
+    if (conversationId === id) {
+      setConversationId(null);
+      setMessages([]);
     }
+    setUserToast("已删除对话");
+    setConversationActionBusyId("");
   };
 
   return (
     <div className={styles.frame}>
       <div className={styles.body}>
-        <aside className={styles.sidebar} aria-label="侧边栏">
-          <div className={styles.avatarWrap} ref={avatarWrapRef}>
-            <button
-              className={`${styles.avatarBtn} ${
-                isLoggedIn ? styles.avatarBtnLoggedIn : ""
-              }`}
-              type="button"
-              aria-label="用户头像"
-              onClick={() => {
-                setDsOpen(false);
-                if (!isLoggedIn) {
-                  setAvatarMenuOpen(false);
-                  setAuthOpen(true);
-                  return;
-                }
-                setAuthOpen(false);
-                setAvatarMenuOpen((value) => !value);
-              }}
-            >
-              {isLoggedIn ? (
-                <img className={styles.avatarImg} src="/avatar.svg" alt="" />
-              ) : (
-                <svg
-                  className={styles.avatarIcon}
-                  width="22"
-                  height="22"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  aria-hidden="true"
+        <aside
+          className={`${styles.sidebar} ${
+            chatSidebarOpen ? styles.sidebarExpanded : styles.sidebarCollapsed
+          }`}
+          aria-label="对话侧边栏"
+        >
+          {chatSidebarOpen ? (
+            <>
+              <div className={styles.sidebarHeader}>
+                <div className={styles.sidebarBrand} aria-label="ima">
+                  <div className={styles.sidebarBrandIcon} aria-hidden="true" />
+                  <div className={styles.sidebarBrandText}>expertise</div>
+                </div>
+                <button
+                  className={styles.sidebarHeaderBtn}
+                  type="button"
+                  aria-label="收起边栏"
+                  onClick={() => setChatSidebarOpen(false)}
                 >
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path
+                      d="M6.5 5.5h11A2 2 0 0 1 19.5 7.5v9A2 2 0 0 1 17.5 18.5h-11A2 2 0 0 1 4.5 16.5v-9A2 2 0 0 1 6.5 5.5Z"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d="M12 5.5v13"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </button>
+              </div>
+
+              <button
+                className={styles.chatSidebarPrimary}
+                type="button"
+                onClick={() => {
+                  if (!isLoggedIn) {
+                    setAuthOpen(true);
+                    return;
+                  }
+                  startNewChat();
+                  maybeCloseChatSidebarOnMobile();
+                }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                   <path
-                    d="M12 12.2c2.2 0 4-1.8 4-4s-1.8-4-4-4-4 1.8-4 4 1.8 4 4 4Z"
-                    fill="currentColor"
+                    d="M4.5 19.5h3.2l11-11a2.2 2.2 0 0 0 0-3.1l-.6-.6a2.2 2.2 0 0 0-3.1 0l-11 11V19.5Z"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinejoin="round"
                   />
                   <path
-                    d="M4.8 20c0-3.5 3.2-6.4 7.2-6.4s7.2 2.9 7.2 6.4v.6H4.8V20Z"
-                    fill="currentColor"
+                    d="M13.3 6.1 17.9 10.7"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
                   />
                 </svg>
-              )}
-            </button>
+                <span>新聊天</span>
+              </button>
 
-            {isLoggedIn && avatarMenuOpen ? (
-              <div className={styles.avatarMenu} role="menu" aria-label="用户菜单">
+              <button
+                className={styles.chatSidebarSearchBtn}
+                type="button"
+                aria-label="搜索聊天"
+                onClick={() => {
+                  setSearchOpen(true);
+                  loadConversationsIfNeeded();
+                }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path
+                    d="M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15Z"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                  />
+                  <path
+                    d="M16.6 16.6 21 21"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <span>搜索聊天</span>
+              </button>
+
+              <div
+                className={`${styles.chatSidebarRecentBox} ${
+                  recentOpen ? styles.chatSidebarRecentBoxOpen : styles.chatSidebarRecentBoxClosed
+                }`}
+                aria-label="最近对话"
+              >
                 <button
-                  className={styles.avatarMenuHeaderBtn}
+                  className={styles.chatSidebarRecentHeader}
                   type="button"
+                  aria-expanded={recentOpen}
                   onClick={() => {
-                    setAvatarMenuOpen(false);
-                    router.push("/me");
+                    setRecentOpen((v) => !v);
+                    if (!recentOpen) loadConversationsIfNeeded();
                   }}
                 >
-                  <img
-                    className={styles.avatarMenuAvatar}
-                    src="/avatar.svg"
-                    alt=""
-                    aria-hidden="true"
-                  />
-                  <div className={styles.avatarMenuName}>{userName}</div>
-                </button>
-                <div className={styles.avatarMenuDivider} aria-hidden="true" />
-                {isAdmin ? (
-                  <>
-                    {[
-                      ["monitoring", "监控与审计"],
-                      ["knowledge", "知识库管理"],
-                      ["plans", "订阅计划管理"],
-                      ["orders", "订单管理"],
-                    ].map(([view, label]) => (
-                      <button
-                        className={styles.avatarMenuItem}
-                        type="button"
-                        role="menuitem"
-                        key={view}
-                        onClick={() => {
-                          setAvatarMenuOpen(false);
-                          setDsOpen(false);
-                          closeAuth();
-                          router.push(`/admin?view=${view}`);
-                        }}
-                      >
-                        <svg
-                          className={styles.avatarMenuItemIcon}
-                          width="20"
-                          height="20"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          aria-hidden="true"
-                        >
-                          <path
-                            d="M4.5 7.5h15v9c0 1.1-.9 2-2 2h-11c-1.1 0-2-.9-2-2v-9Z"
-                            stroke="currentColor"
-                            strokeWidth="1.8"
-                            strokeLinejoin="round"
-                          />
-                          <path
-                            d="M4.5 9.5h15"
-                            stroke="currentColor"
-                            strokeWidth="1.8"
-                            strokeLinecap="round"
-                          />
-                          <path
-                            d="M8 6.5h8"
-                            stroke="currentColor"
-                            strokeWidth="1.8"
-                            strokeLinecap="round"
-                          />
-                        </svg>
-                        <span>{label}</span>
-                      </button>
-                    ))}
-                  </>
-                ) : (
-                  <>
-                    <button
-                      className={styles.avatarMenuItem}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setAvatarMenuOpen(false);
-                        setDsOpen(false);
-                        setAuthOpen(false);
-                        router.push("/subscribe");
-                      }}
-                    >
-                      <svg
-                        className={styles.avatarMenuItemIcon}
-                        width="20"
-                        height="20"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <path
-                          d="M4.5 7.5h15v9c0 1.1-.9 2-2 2h-11c-1.1 0-2-.9-2-2v-9Z"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinejoin="round"
-                        />
-                        <path
-                          d="M4.5 9.5h15"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinecap="round"
-                        />
-                        <path
-                          d="M8 6.5h8"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinecap="round"
-                        />
-                      </svg>
-                      <span>订阅</span>
-                    </button>
-
-                    <button
-                      className={styles.avatarMenuItem}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setAvatarMenuOpen(false);
-                        setDsOpen(false);
-                        setAuthOpen(false);
-                        router.push("/organization");
-                      }}
-                    >
-                      <svg
-                        className={styles.avatarMenuItemIcon}
-                        width="20"
-                        height="20"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <path
-                          d="M7 7.5a5 5 0 0 1 10 0v1.3H7V7.5Z"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinejoin="round"
-                        />
-                        <path
-                          d="M5.5 20v-7.2c0-.9.7-1.6 1.6-1.6h9.8c.9 0 1.6.7 1.6 1.6V20"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinejoin="round"
-                        />
-                        <path
-                          d="M9.2 14.2h5.6"
-                          stroke="currentColor"
-                          strokeWidth="1.8"
-                          strokeLinecap="round"
-                        />
-                      </svg>
-                      <span>组织</span>
-                    </button>
-
-                  </>
-                )}
-
-                <button
-                  className={`${styles.avatarMenuItem} ${styles.avatarMenuItemDanger}`}
-                  type="button"
-                  role="menuitem"
-                  onPointerDown={handleLogout}
-                  onTouchStart={handleLogout}
-                  onClick={handleLogout}
-                >
+                  <span className={styles.chatSidebarSectionTitle}>最近</span>
                   <svg
-                    className={styles.avatarMenuItemIcon}
-                    width="20"
-                    height="20"
+                    className={`${styles.chatSidebarChevron} ${
+                      recentOpen ? styles.chatSidebarChevronOpen : ""
+                    }`}
+                    width="18"
+                    height="18"
                     viewBox="0 0 24 24"
                     fill="none"
                     aria-hidden="true"
                   >
                     <path
-                      d="M10 7V5.5A2.5 2.5 0 0 1 12.5 3h6A2.5 2.5 0 0 1 21 5.5v13A2.5 2.5 0 0 1 18.5 21h-6A2.5 2.5 0 0 1 10 18.5V17"
+                      d="m9 6 6 6-6 6"
                       stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinejoin="round"
-                    />
-                    <path
-                      d="M3 12h10"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinecap="round"
-                    />
-                    <path
-                      d="M7 8l-4 4 4 4"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
+                      strokeWidth="2.2"
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
                   </svg>
-                  <span>退出</span>
                 </button>
+
+                <div
+                  className={`${styles.chatSidebarList} ${
+                    recentOpen ? styles.chatSidebarListOpen : styles.chatSidebarListClosed
+                  }`}
+                  role="list"
+                >
+                  {!isLoggedIn ? (
+                    <div className={styles.chatSidebarEmpty}>登录后查看最近对话</div>
+                  ) : convError ? (
+                    <div className={styles.chatSidebarEmpty}>{convError}</div>
+                  ) : convLoading && conversations.length === 0 ? (
+                    <div className={styles.chatSidebarEmpty}>加载中…</div>
+                  ) : visibleConversations.length === 0 ? (
+                    <div className={styles.chatSidebarEmpty}>
+                      {chatSidebarQuery.trim() ? "没有匹配的对话" : "暂无对话"}
+                    </div>
+                  ) : (
+	                    visibleConversations.slice(0, 80).map((c) => (
+	                      <div
+	                        className={styles.chatSidebarItemRow}
+	                        key={c.id}
+	                        role="listitem"
+	                        data-conversation-action-wrap
+	                      >
+	                        {renamingConversationId === c.id ? (
+	                          <div
+	                            className={`${styles.chatSidebarItem} ${
+	                              c.id === conversationId ? styles.chatSidebarItemActive : ""
+	                            }`}
+	                          >
+	                            <input
+	                              className={styles.chatSidebarRenameInput}
+	                              value={renameConversationDraft}
+	                              autoFocus
+	                              onChange={(event) => setRenameConversationDraft(event.target.value)}
+	                              onKeyDown={(event) => {
+	                                if (event.key === "Enter") {
+	                                  event.preventDefault();
+	                                  submitRenameConversation();
+	                                }
+	                                if (event.key === "Escape") {
+	                                  event.preventDefault();
+	                                  cancelRenameConversation();
+	                                }
+	                              }}
+	                              onBlur={() => {
+	                                if (!renameConversationDraft.trim()) {
+	                                  cancelRenameConversation();
+	                                  return;
+	                                }
+	                                submitRenameConversation();
+	                              }}
+	                            />
+	                          </div>
+	                        ) : (
+	                          <button
+	                            className={`${styles.chatSidebarItem} ${
+	                              c.id === conversationId ? styles.chatSidebarItemActive : ""
+	                            }`}
+	                            type="button"
+	                            onClick={() => {
+	                              void openConversation(c.id);
+	                              maybeCloseChatSidebarOnMobile();
+	                            }}
+	                          >
+	                            <>
+	                              <div className={styles.chatSidebarItemTitle}>{c.title}</div>
+	                              <div className={styles.chatSidebarItemMeta}>
+	                                {(() => {
+	                                  const dateRaw = c.last_message_at ?? c.updated_at ?? "";
+	                                  const date =
+	                                    dateRaw && dateRaw.startsWith("0001-01-01")
+	                                      ? ""
+	                                      : dateRaw
+	                                        ? dateRaw.slice(0, 10)
+	                                        : "";
+	                                  return `${c.status}${date ? ` · ${date}` : ""}`;
+	                                })()}
+	                              </div>
+	                            </>
+	                          </button>
+	                        )}
+
+	                        {CONVERSATION_ACTIONS_ENABLED ? (
+	                          <button
+	                            className={styles.chatSidebarItemActionBtn}
+	                            type="button"
+	                            aria-label="更多操作"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              toggleConversationActionMenu(c.id, event.currentTarget);
+                            }}
+	                          >
+	                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+	                              <circle cx="5" cy="12" r="2" fill="currentColor" />
+	                              <circle cx="12" cy="12" r="2" fill="currentColor" />
+	                              <circle cx="19" cy="12" r="2" fill="currentColor" />
+	                            </svg>
+	                          </button>
+	                        ) : null}
+	                      </div>
+	                    ))
+                  )}
+                </div>
               </div>
-            ) : null}
+            </>
+          ) : (
+            <div className={styles.sidebarIconStack} aria-label="快捷入口">
+              <div className={styles.tooltipWrap}>
+                <button
+                  className={styles.sidebarBrandBtn}
+                  type="button"
+                  aria-label="打开边栏"
+                  onClick={() =>
+                    openChatSidebarAnd(() => {
+                      if (isLoggedIn && conversations.length === 0 && !convLoading)
+                        void loadConversations();
+                    })
+                  }
+                >
+                  <img
+                    className={styles.sidebarBrandLogo}
+                    src="/window.svg"
+                    alt=""
+                    aria-hidden="true"
+                  />
+                  <svg
+                    className={styles.sidebarBrandOpenIcon}
+                    width="24"
+                    height="24"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M6.5 5.5h11A2 2 0 0 1 19.5 7.5v9A2 2 0 0 1 17.5 18.5h-11A2 2 0 0 1 4.5 16.5v-9A2 2 0 0 1 6.5 5.5Z"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d="M12 5.5v13"
+                      stroke="currentColor"
+                      strokeWidth="1.9"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </button>
+                <div className={styles.tooltip} role="status">
+                  <span>打开边栏</span>
+                </div>
+              </div>
+
+            </div>
+          )}
+
+              <div className={styles.sidebarBottom}>
+            <div className={styles.avatarWrap} ref={avatarWrapRef}>
+              <button
+                className={styles.accountBtn}
+                type="button"
+                aria-label="账号信息"
+                onClick={() => {
+                  setDsOpen(false);
+                  if (!isLoggedIn) {
+                    setAvatarMenuOpen(false);
+                    setAuthOpen(true);
+                    return;
+                  }
+                  setAuthOpen(false);
+                  setAvatarMenuOpen((value) => !value);
+                }}
+              >
+                <span
+                  className={`${styles.avatarBtn} ${
+                    isLoggedIn ? styles.avatarBtnLoggedIn : ""
+                  }`}
+                  aria-hidden="true"
+                >
+                  {isLoggedIn ? (
+                    <img className={styles.avatarImg} src="/avatar.svg" alt="" />
+                  ) : (
+                    <svg
+                      className={styles.avatarIcon}
+                      width="22"
+                      height="22"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M12 12.2c2.2 0 4-1.8 4-4s-1.8-4-4-4-4 1.8-4 4 1.8 4 4 4Z"
+                        fill="currentColor"
+                      />
+                      <path
+                        d="M4.8 20c0-3.5 3.2-6.4 7.2-6.4s7.2 2.9 7.2 6.4v.6H4.8V20Z"
+                        fill="currentColor"
+                      />
+                    </svg>
+                  )}
+                </span>
+                {isLoggedIn ? (
+                  <span className={styles.accountText}>
+                    <span className={styles.accountName}>{userName}</span>
+                    <span className={styles.accountPlan}>{billingPlanLabel || "Free"}</span>
+                  </span>
+                ) : null}
+              </button>
+
+              {isLoggedIn && avatarMenuOpen ? (
+                <div className={styles.avatarMenu} role="menu" aria-label="用户菜单">
+                  <button
+                    className={styles.avatarMenuHeaderBtn}
+                    type="button"
+                    onClick={() => {
+                      setAvatarMenuOpen(false);
+                      router.push("/me");
+                    }}
+                  >
+                    <img
+                      className={styles.avatarMenuAvatar}
+                      src="/avatar.svg"
+                      alt=""
+                      aria-hidden="true"
+                    />
+                    <div className={styles.avatarMenuName}>{userName}</div>
+                  </button>
+                  <div className={styles.avatarMenuDivider} aria-hidden="true" />
+                  {isAdmin ? (
+                    <>
+                      {[
+                        ["knowledge", "知识库管理"],
+                        ["authorization", "管理授权"],
+                      ].map(([view, label]) => (
+                        <button
+                          className={styles.avatarMenuItem}
+                          type="button"
+                          role="menuitem"
+                          key={view}
+                          onClick={() => {
+                            setAvatarMenuOpen(false);
+                            setDsOpen(false);
+                            closeAuth();
+                            router.push(`/admin?view=${view}`);
+                          }}
+                        >
+                          <svg
+                            className={styles.avatarMenuItemIcon}
+                            width="20"
+                            height="20"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M4.5 7.5h15v9c0 1.1-.9 2-2 2h-11c-1.1 0-2-.9-2-2v-9Z"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinejoin="round"
+                            />
+                            <path
+                              d="M4.5 9.5h15"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                            />
+                            <path
+                              d="M8 6.5h8"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                            />
+                          </svg>
+                          <span>{label}</span>
+                        </button>
+                      ))}
+                    </>
+                  ) : null}
+
+                  <button
+                    className={`${styles.avatarMenuItem} ${styles.avatarMenuItemDanger}`}
+                    type="button"
+                    role="menuitem"
+                    onPointerDown={handleLogout}
+                    onTouchStart={handleLogout}
+                    onClick={handleLogout}
+                  >
+                    <svg
+                      className={styles.avatarMenuItemIcon}
+                      width="20"
+                      height="20"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M10 7V5.5A2.5 2.5 0 0 1 12.5 3h6A2.5 2.5 0 0 1 21 5.5v13A2.5 2.5 0 0 1 18.5 21h-6A2.5 2.5 0 0 1 10 18.5V17"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinejoin="round"
+                      />
+                      <path
+                        d="M3 12h10"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                      />
+                      <path
+                        d="M7 8l-4 4 4 4"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span>退出</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
-          <div className={styles.sidebarSpacer} />
-          <button
-            className={styles.sidebarIconBtn}
-            type="button"
-            aria-label="历史记录"
-            onClick={() => {
-              if (!isLoggedIn) {
-                setAuthOpen(true);
-                return;
-              }
-              router.push("/history");
-            }}
-          >
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path
-                d="M12 8v5l3 2"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M4.7 12a7.3 7.3 0 1 0 2.1-5.15"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-              />
-              <path
-                d="M4.8 5.1v3.8h3.8"
-                stroke="currentColor"
-                strokeWidth="1.9"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </button>
         </aside>
+
+        {chatSidebarOpen ? (
+          <button
+            className={styles.chatSidebarBackdrop}
+            type="button"
+            aria-label="关闭对话侧边栏"
+            onClick={() => setChatSidebarOpen(false)}
+          />
+        ) : null}
 
         <main
           className={`${styles.stage} ${
@@ -1752,11 +2882,7 @@ export default function HomeClient({
                   className={styles.chatBack}
                   type="button"
                   aria-label="返回新对话"
-                  onClick={() => {
-                    setConversationId(null);
-                    setMessages([]);
-                    setChatError("");
-                  }}
+                  onClick={startNewChat}
                 >
                   <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                     <path
@@ -1781,41 +2907,107 @@ export default function HomeClient({
                         ) : null}
 
                         {turn.answers
-                          .filter((answer) => answer.content.trim())
-                          .map((answer) => (
-                            <section className={styles.answerBlock} key={answer.id}>
-                              <div className={styles.answerByline}>
-                                <img
-                                  className={styles.answerLogo}
-                                  src="/avatar.svg"
-                                  alt=""
-                                  aria-hidden="true"
-                                />
-                                <span>expert</span>
-                              </div>
-                              <div className={styles.answerContent}>
-                                {renderMarkdown(answer.content)}
-                              </div>
+                          .filter(
+                            (answer) =>
+                              answer.content.trim() ||
+                              (answer.reasoningSteps?.length ?? 0) > 0
+                          )
+                          .map((answer) => {
+                            const reasoningSteps = answer.reasoningSteps ?? [];
+                            const reasoningActive = reasoningSteps.some(
+                              (step) => step.status === "active" || step.status === "pending"
+                            );
+                            const hasAnswerContent = !!answer.content.trim();
+
+                            return (
+                              <section className={styles.answerBlock} key={answer.id}>
+                                <div className={styles.answerByline}>
+                                  <img
+                                    className={styles.answerLogo}
+                                    src="/avatar.svg"
+                                    alt=""
+                                    aria-hidden="true"
+                                  />
+                                  <span>expert</span>
+                                </div>
+                                {reasoningSteps.length > 0 && !hasAnswerContent ? (
+                                  <div className={styles.reasoningPanel}>
+                                    <div className={styles.reasoningHeader}>
+                                      <span>多跳处理</span>
+                                      <span className={styles.reasoningMeta}>
+                                        {reasoningActive ? "进行中" : "处理中"}
+                                      </span>
+                                    </div>
+                                    <div className={styles.reasoningSteps}>
+                                      {reasoningSteps.map((step) => (
+                                        <div
+                                          className={`${styles.reasoningStep} ${
+                                            step.status === "active"
+                                              ? styles.reasoningStepActive
+                                              : step.status === "done"
+                                                ? styles.reasoningStepDone
+                                                : step.status === "error"
+                                                  ? styles.reasoningStepError
+                                                  : ""
+                                          }`}
+                                          key={step.id}
+                                        >
+                                          <span className={styles.reasoningDot} aria-hidden="true" />
+                                          <span className={styles.reasoningStepText}>
+                                            <span className={styles.reasoningStepTitle}>
+                                              {step.title}
+                                            </span>
+                                            {step.detail ? (
+                                              <span className={styles.reasoningStepDetail}>
+                                                {step.detail}
+                                              </span>
+                                            ) : null}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                ) : null}
+                                {hasAnswerContent ? (
+                                  <div className={styles.answerContent}>
+                                    {renderMarkdown(answer.content)}
+                                  </div>
+                              ) : null}
                               {answer.references && answer.references.length > 0 ? (
                                 <div className={styles.referenceWrap}>
                                   <button
                                     className={styles.referenceSummary}
                                     type="button"
-                                    onClick={() =>
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      const target = (event.target as HTMLElement).closest<HTMLElement>(
+                                        "[data-reference-index]"
+                                      );
+                                      const rawIndex = target?.dataset.referenceIndex;
+                                      const parsedIndex = rawIndex
+                                        ? Number.parseInt(rawIndex, 10)
+                                        : 0;
+                                      const nextIndex =
+                                        Number.isInteger(parsedIndex) &&
+                                        parsedIndex >= 0 &&
+                                        parsedIndex < (answer.references?.length ?? 0)
+                                          ? parsedIndex
+                                          : 0;
                                       setReferenceDialog({
                                         references: answer.references ?? [],
-                                        index: 0,
-                                      })
-                                    }
+                                        index: nextIndex,
+                                      });
+                                    }}
                                   >
                                     <span className={styles.referenceText}>
                                       引用 {answer.references.length} 篇资料作为参考
                                     </span>
                                     <span className={styles.referencePills} aria-hidden="true">
-                                      {answer.references.slice(0, 4).map((ref, refIndex) => (
+                                      {answer.references.map((ref, refIndex) => (
                                         <span
                                           className={styles.referencePill}
                                           key={`${answer.id}-ref-${ref.document_id}-${refIndex}`}
+                                          data-reference-index={refIndex}
                                         >
                                           {refIndex + 1}
                                         </span>
@@ -1840,12 +3032,17 @@ export default function HomeClient({
                                   </button>
                                 </div>
                               ) : null}
-                            </section>
-                          ))}
+                              </section>
+                            );
+                          })}
 
                         {chatSending &&
                         index === chatTurns.length - 1 &&
-                        !turn.answers.some((answer) => answer.content.trim()) ? (
+                        !turn.answers.some(
+                          (answer) =>
+                            answer.content.trim() ||
+                            (answer.reasoningSteps?.length ?? 0) > 0
+                        ) ? (
                           <section className={styles.answerBlock}>
                             <div className={styles.answerByline}>
                               <img
@@ -2037,13 +3234,15 @@ export default function HomeClient({
                                     </span>
                                   </span>
                                 </button>
-                                <button
-                                  className={styles.convHeaderBtn}
-                                  type="button"
-                                  onClick={() => void archiveConversation(c.id)}
-                                >
-                                  归档
-                                </button>
+                                {ARCHIVE_FEATURE_ENABLED ? (
+                                  <button
+                                    className={styles.convHeaderBtn}
+                                    type="button"
+                                    onClick={() => void archiveConversation(c.id)}
+                                  >
+                                    归档
+                                  </button>
+                                ) : null}
                               </div>
                             ))}
                           </div>
@@ -2060,7 +3259,17 @@ export default function HomeClient({
                       type="button"
                       aria-haspopup="dialog"
                       aria-expanded={dsOpen}
-                      onClick={() => setDsOpen((value) => !value)}
+                      onClick={() => {
+                        if (!isLoggedIn) {
+                          setAuthOpen(true);
+                          return;
+                        }
+                        setDsOpen((value) => {
+                          const next = !value;
+                          if (next) void loadLlmModels();
+                          return next;
+                        });
+                      }}
                     >
                       <svg
                         className={styles.chipIcon}
@@ -2219,26 +3428,32 @@ export default function HomeClient({
                         <div className={styles.divider} aria-hidden="true" />
 
                         <div className={styles.modelList} aria-label="模型选择">
-                          {(["deepseek"] as const).map((id) => (
+                          {llmLoading ? (
+                            <div className={styles.modelState}>正在加载模型…</div>
+                          ) : null}
+                          {!llmLoading && llmError ? (
+                            <div className={styles.modelState}>{llmError}</div>
+                          ) : null}
+                          {llmModels.map((item) => (
                             <button
-                              key={id}
+                              key={item.id}
                               className={`${styles.modelOption} ${
-                                model === id ? styles.modelOptionActive : ""
+                                model === item.id ? styles.modelOptionActive : ""
                               }`}
                               type="button"
-                              onClick={() => setModel(id)}
+                              onClick={() => setModel(item.id)}
                             >
                               <span className={styles.modelText}>
                                 <span
                                   className={`${styles.modelName} ${
-                                    model === id ? styles.modelNameActive : ""
+                                    model === item.id ? styles.modelNameActive : ""
                                   }`}
                                 >
-                                  DeepSeek
+                                  {item.name}
                                 </span>
-                                <span className={styles.modelDesc}>通用逻辑推理</span>
+                                <span className={styles.modelDesc}>{item.description}</span>
                               </span>
-                              {model === id ? (
+                              {model === item.id ? (
                                 <span className={styles.checkIcon} aria-hidden="true">
                                   ✓
                                 </span>
@@ -2378,34 +3593,54 @@ export default function HomeClient({
 
                   <button
                     className={`${styles.iconCircle} ${styles.sendBtn} ${
-                      canSend ? styles.sendBtnActive : ""
+                      chatSending || canSend ? styles.sendBtnActive : ""
                     }`}
                     type="button"
-                    aria-label="发送"
-                    disabled={!canChatSend}
-                    onClick={() => void sendChat()}
+                    aria-label={chatSending ? "停止生成" : "发送"}
+                    disabled={!canSend && !chatSending}
+                    onClick={() => void (chatSending ? cancelChat() : sendChat())}
                   >
-                    <svg
-                      className={styles.iconSvg}
-                      width="18"
-                      height="18"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="M20 4 3 11.3l7.3 2.4L12.7 21 20 4Z"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinejoin="round"
-                      />
-                      <path
-                        d="M20 4 10.3 13.7"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                      />
-                    </svg>
+                    {chatSending ? (
+                      <svg
+                        className={styles.iconSvg}
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <rect
+                          x="6"
+                          y="6"
+                          width="12"
+                          height="12"
+                          rx="2"
+                          fill="currentColor"
+                        />
+                      </svg>
+                    ) : (
+                      <svg
+                        className={styles.iconSvg}
+                        width="18"
+                        height="18"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M20 4 3 11.3l7.3 2.4L12.7 21 20 4Z"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinejoin="round"
+                        />
+                        <path
+                          d="M20 4 10.3 13.7"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                    )}
                   </button>
                 </div>
               </div>
@@ -2415,86 +3650,260 @@ export default function HomeClient({
       </div>
 
       {referenceDialog ? (
+        <div
+          className={styles.referenceDialog}
+          role="dialog"
+          aria-label="全部参考资料"
+        >
+          <button
+            className={styles.modalClose}
+            type="button"
+            aria-label="关闭"
+            onClick={() => setReferenceDialog(null)}
+          >
+            <svg
+              className={styles.iconSvg}
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M6 6l12 12M18 6 6 18"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+
+          <div className={styles.referenceDialogHead}>
+            <div className={styles.referenceDialogEyebrow}>
+              引用 {referenceDialog.references.length} 篇资料作为参考
+            </div>
+            <h2 className={styles.referenceDialogTitle}>全部参考资料</h2>
+          </div>
+
+          <div className={styles.referenceDrawerList} aria-label="参考资料列表">
+            {referenceDialog.references.map((ref, index) => {
+              const snippet =
+                stripMarkdownSyntax(ref.snippet ?? "") ||
+                "这条参考资料没有返回片段内容。";
+              const meta =
+                ref.document_id && ref.document_id !== ref.title ? ref.document_id : "";
+
+              return (
+                <article
+                  className={`${styles.referenceDrawerCard} ${
+                    index === referenceDialog.index ? styles.referenceDrawerCardActive : ""
+                  }`}
+                  key={`${ref.document_id || ref.title}-${index}`}
+                  aria-label={`查看第 ${index + 1} 篇参考资料`}
+                >
+                  <div className={styles.referenceDrawerCardTop}>
+                    <span className={styles.referenceDrawerIndex}>{index + 1}</span>
+                    <span className={styles.referenceDrawerCardTitle}>
+                      {ref.title || `参考资料 ${index + 1}`}
+                    </span>
+                  </div>
+                  {meta ? (
+                    <div className={styles.referenceDrawerCardMeta}>{meta}</div>
+                  ) : null}
+                  <div className={styles.referenceDrawerCardSnippet}>{snippet}</div>
+                  <div className={styles.referencePreviewRow}>
+                    {ref.preview_url ? (
+                      <a
+                        className={styles.referencePreviewLink}
+                        href={ref.preview_url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        预览文件
+                      </a>
+                    ) : (
+                      <span className={styles.referencePreviewDisabled}>暂无预览链接</span>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {searchOpen ? (
         <div className={styles.modalOverlay} role="presentation">
           <button
             className={styles.modalBackdrop}
             type="button"
-            aria-label="关闭参考资料弹窗"
-            onPointerDown={() => setReferenceDialog(null)}
-            onTouchStart={() => setReferenceDialog(null)}
-            onClick={() => setReferenceDialog(null)}
+            aria-label="关闭搜索弹窗"
+            onClick={() => {
+              setSearchOpen(false);
+              setSearchQuery("");
+            }}
           />
-          <div
-            className={styles.referenceDialog}
-            role="dialog"
-            aria-modal="true"
-            aria-label="引用资料"
-          >
-            <button
-              className={styles.modalClose}
-              type="button"
-              aria-label="关闭"
-              onClick={() => setReferenceDialog(null)}
-            >
-              <svg
-                className={styles.iconSvg}
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="M6 6l12 12M18 6 6 18"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
+          <div className={styles.searchDialog} role="dialog" aria-modal="true" aria-label="搜索聊天">
+            <div className={styles.searchDialogHeader}>
+              <div className={styles.searchInputWrap}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15Z" stroke="currentColor" strokeWidth="2" />
+                  <path d="M16.6 16.6 21 21" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+                <input
+                  className={styles.searchDialogInput}
+                  placeholder="搜索聊天..."
+                  autoFocus
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onFocus={() => loadConversationsIfNeeded()}
                 />
+              </div>
+              <button
+                className={styles.searchDialogClose}
+                type="button"
+                aria-label="关闭"
+                onClick={() => {
+                  setSearchOpen(false);
+                  setSearchQuery("");
+                }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6 6 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+              </button>
+            </div>
+
+            <button
+              className={styles.searchNewChatBtn}
+              type="button"
+              onClick={() => {
+                setSearchOpen(false);
+                setSearchQuery("");
+                startNewChat();
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M4.5 19.5h3.2l11-11a2.2 2.2 0 0 0 0-3.1l-.6-.6a2.2 2.2 0 0 0-3.1 0l-11 11V19.5Z" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+                <path d="M13.3 6.1 17.9 10.7" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
               </svg>
+              <span>新聊天</span>
             </button>
 
-            <div className={styles.referenceDialogHead}>
-              <div className={styles.referenceDialogEyebrow}>
-                引用 {referenceDialog.references.length} 篇资料作为参考
-              </div>
-              <h2 className={styles.referenceDialogTitle}>
-                参考资料 {referenceDialog.index + 1}
-              </h2>
-              {referenceDialog.references[referenceDialog.index]?.title ? (
-                <div className={styles.referenceDialogSource}>
-                  {referenceDialog.references[referenceDialog.index]?.title}
+            <div className={styles.searchDialogList}>
+              {searchGroupedConversations.map((group) => (
+                <div className={styles.searchGroup} key={group.label}>
+                  <div className={styles.searchGroupLabel}>{group.label}</div>
+                  {group.items.map((c) => (
+                    <button
+                      key={c.id}
+                      className={styles.searchItem}
+                      type="button"
+                      onClick={() => {
+                        setSearchOpen(false);
+                        setSearchQuery("");
+                        void openConversation(c.id);
+                        maybeCloseChatSidebarOnMobile();
+                      }}
+                    >
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M7.2 18.8 4.5 21V7.5C4.5 6.4 5.4 5.5 6.5 5.5h11c1.1 0 2 .9 2 2v7c0 1.1-.9 2-2 2h-7.9L7.2 18.8Z" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+                      </svg>
+                      <span className={styles.searchItemTitle}>{c.title}</span>
+                    </button>
+                  ))}
+                </div>
+              ))}
+              {searchFilteredConversations.length === 0 ? (
+                <div className={styles.searchEmpty}>
+                  {searchQuery.trim() ? "没有匹配的对话" : "暂无对话"}
                 </div>
               ) : null}
             </div>
+          </div>
+        </div>
+      ) : null}
 
-            <div className={styles.referenceTabs} aria-label="引用资料列表">
-              {referenceDialog.references.map((ref, index) => (
-                <button
-                  className={`${styles.referenceTab} ${
-                    index === referenceDialog.index ? styles.referenceTabActive : ""
-                  }`}
-                  type="button"
-                  key={`${ref.document_id}-${index}`}
-                  aria-label={`查看第 ${index + 1} 篇参考资料`}
-                  onClick={() => setReferenceDialog({ ...referenceDialog, index })}
-                >
-                  {index + 1}
-                </button>
-              ))}
-            </div>
-
-            <div className={styles.referenceSnippet}>
-              {referenceDialog.references[referenceDialog.index]?.snippet ||
-                "这条参考资料没有返回片段内容。"}
-            </div>
-
-            {referenceDialog.references[referenceDialog.index]?.document_id &&
-            referenceDialog.references[referenceDialog.index]?.document_id !==
-              referenceDialog.references[referenceDialog.index]?.title ? (
-              <div className={styles.referenceDocId}>
-                {referenceDialog.references[referenceDialog.index]?.document_id}
+      {ARCHIVE_FEATURE_ENABLED && archiveOpen ? (
+        <div className={styles.modalOverlay} role="presentation">
+          <button
+            className={styles.modalBackdrop}
+            type="button"
+            aria-label="关闭归档弹窗"
+            onClick={() => {
+              setArchiveOpen(false);
+              setArchiveQuery("");
+              setArchiveError("");
+            }}
+          />
+          <div className={styles.searchDialog} role="dialog" aria-modal="true" aria-label="归档对话">
+            <div className={styles.searchDialogHeader}>
+              <div className={styles.searchInputWrap}>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path
+                    d="M4.5 7.5h15v9c0 1.1-.9 2-2 2h-11c-1.1 0-2-.9-2-2v-9Z"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinejoin="round"
+                  />
+                  <path d="M4.5 9.5h15" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+                <input
+                  className={styles.searchDialogInput}
+                  placeholder="搜索归档对话..."
+                  autoFocus
+                  value={archiveQuery}
+                  onChange={(e) => setArchiveQuery(e.target.value)}
+                  onFocus={() => void loadArchivedConversations()}
+                />
               </div>
-            ) : null}
+              <button
+                className={styles.searchDialogClose}
+                type="button"
+                aria-label="关闭"
+                onClick={() => {
+                  setArchiveOpen(false);
+                  setArchiveQuery("");
+                  setArchiveError("");
+                }}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6 6l12 12M18 6 6 18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+              </button>
+            </div>
+
+            <div className={styles.searchDialogList}>
+              {archiveLoading ? <div className={styles.searchEmpty}>加载中…</div> : null}
+              {!archiveLoading && archiveError ? (
+                <div className={styles.searchEmpty}>{archiveError}</div>
+              ) : null}
+              {!archiveLoading && !archiveError
+                ? archiveFilteredConversations.map((c) => (
+                    <button
+                      key={c.id}
+                      className={styles.searchItem}
+                      type="button"
+                      onClick={() => {
+                        setArchiveOpen(false);
+                        setArchiveQuery("");
+                        void openConversation(c.id);
+                        maybeCloseChatSidebarOnMobile();
+                      }}
+                    >
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M7.2 18.8 4.5 21V7.5C4.5 6.4 5.4 5.5 6.5 5.5h11c1.1 0 2 .9 2 2v7c0 1.1-.9 2-2 2h-7.9L7.2 18.8Z" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+                      </svg>
+                      <span className={styles.searchItemTitle}>{c.title}</span>
+                    </button>
+                  ))
+                : null}
+              {!archiveLoading && !archiveError && archiveFilteredConversations.length === 0 ? (
+                <div className={styles.searchEmpty}>
+                  {archiveQuery.trim() ? "没有匹配的归档对话" : "暂无归档对话"}
+                </div>
+              ) : null}
+            </div>
           </div>
         </div>
       ) : null}
@@ -2830,6 +4239,39 @@ export default function HomeClient({
           </div>
         </div>
       ) : null}
+
+	      {CONVERSATION_ACTIONS_ENABLED && conversationActionMenuId && typeof document !== "undefined"
+	        ? createPortal(
+	            <div
+	              className={`${styles.chatSidebarActionMenu} ${styles.chatSidebarActionMenuFloating}`}
+	              style={conversationActionMenuStyle}
+	              data-conversation-action-wrap
+	            >
+	              <button
+	                className={styles.chatSidebarActionMenuItem}
+	                type="button"
+	                onClick={() => startRenameConversation(conversationActionMenuId)}
+	              >
+	                重命名
+	              </button>
+	              <button
+	                className={styles.chatSidebarActionMenuItem}
+	                type="button"
+	                onClick={() => togglePinConversationLocal(conversationActionMenuId)}
+	              >
+	                {pinnedConversationIds.includes(conversationActionMenuId) ? "取消置顶" : "置顶"}
+	              </button>
+	              <button
+	                className={`${styles.chatSidebarActionMenuItem} ${styles.chatSidebarActionMenuItemDanger}`}
+	                type="button"
+	                onClick={() => deleteConversationLocal(conversationActionMenuId)}
+	              >
+	                删除
+	              </button>
+            </div>,
+            document.body
+          )
+        : null}
 
       {userToast ? (
         <div className={styles.toastTop} role="status" aria-live="polite">

@@ -1,14 +1,16 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useRouter, useSearchParams } from "next/navigation";
 import { formatChinaDateTime } from "@/lib/datetime";
-import { fetchWithLocalCache } from "@/lib/clientAuth";
+import { fetchWithAdminAutoRefresh } from "@/lib/clientAuth";
 import UserAvatarMenu from "../_components/UserAvatarMenu";
 import shell from "../page.module.css";
 import styles from "./page.module.css";
 
-type AdminView = "monitoring" | "knowledge" | "plans" | "orders";
+type AdminView = "monitoring" | "knowledge" | "authorization" | "plans" | "orders";
+type SectionNavItem = { id: string; label: string };
 
 type ApiEnvelope<T> = {
   code: number;
@@ -66,9 +68,11 @@ type KnowledgeBase = {
   id: string;
   name: string;
   description?: string;
+  visibility?: string;
   scope?: string;
   status?: string;
   version?: number;
+  created_at?: string;
   updated_at?: string;
 };
 
@@ -82,6 +86,26 @@ type KnowledgeDocument = {
   kb_status?: string;
   chunk_count?: number;
   created_at?: string;
+};
+
+type DocumentJob = {
+  id: string;
+  document_id?: string;
+  type?: string;
+  status?: string;
+  progress?: number;
+  error_message?: string;
+  created_at?: string;
+  updated_at?: string;
+};
+
+type AdminRole = "User" | "Admin" | "Expert" | "Ops";
+
+type RoleGrantRecord = {
+  id: string;
+  user_id: string;
+  role: AdminRole;
+  granted_at: string;
 };
 
 type SubscriptionPlan = {
@@ -110,16 +134,59 @@ type PaymentOrder = {
   created_at?: string;
 };
 
+type JsonRecord = Record<string, unknown>;
+type UploadTarget = {
+  uploadUrl: string;
+  headers: Record<string, string>;
+};
+type MultipartUploadTarget = UploadTarget & {
+  partNumber: number;
+};
+
+const MULTIPART_THRESHOLD_BYTES = 20 * 1024 * 1024;
+const DEFAULT_MULTIPART_PART_SIZE_BYTES = 5 * 1024 * 1024;
+const MAX_MULTIPART_PARTS = 1000;
+
 const adminViews: Array<{ id: AdminView; label: string; pill: string }> = [
-  { id: "monitoring", label: "监控与审计", pill: "运行状态" },
   { id: "knowledge", label: "知识库管理", pill: "内容资产" },
-  { id: "plans", label: "订阅计划管理", pill: "计费配置" },
-  { id: "orders", label: "订单管理", pill: "支付订单" },
+  { id: "authorization", label: "管理授权", pill: "权限管理" },
 ];
+
+const adminRoleOptions: AdminRole[] = ["User", "Admin", "Expert", "Ops"];
+
+const adminSections: Record<AdminView, SectionNavItem[]> = {
+  monitoring: [
+    { id: "monitoring-overview", label: "监控与审计" },
+    { id: "monitoring-audit-logs", label: "审计日志" },
+    { id: "monitoring-ai-answers", label: "AI 回答记录" },
+    { id: "monitoring-retrieval-logs", label: "检索日志" },
+  ],
+  knowledge: [
+    { id: "knowledge-overview", label: "知识库管理" },
+    { id: "knowledge-list", label: "知识库列表" },
+    { id: "knowledge-documents", label: "文档管理" },
+  ],
+  authorization: [
+    { id: "authorization-overview", label: "管理授权" },
+    { id: "authorization-grant", label: "角色授权" },
+    { id: "authorization-records", label: "授权记录" },
+  ],
+  plans: [
+    { id: "plans-overview", label: "订阅计划管理" },
+    { id: "plans-list", label: "计划列表" },
+  ],
+  orders: [
+    { id: "orders-overview", label: "订单管理" },
+    { id: "orders-list", label: "订单列表" },
+  ],
+};
 
 const viewSet = new Set(adminViews.map((view) => view.id));
 
 async function parseResponse<T>(response: Response) {
+  if (response.status === 204 || response.status === 205) {
+    return undefined as T;
+  }
   const json = (await response.json().catch(() => null)) as ApiEnvelope<T> | null;
   if (!response.ok || !json || json.code !== 0) {
     throw new Error(json?.message || "请求失败");
@@ -128,12 +195,161 @@ async function parseResponse<T>(response: Response) {
 }
 
 async function adminFetch<T>(url: string, init?: RequestInit) {
-  const response = await fetchWithLocalCache(url, init);
+  const response = await fetchWithAdminAutoRefresh(url, init);
   return parseResponse<T>(response);
 }
 
+function asRecord(value: unknown): JsonRecord | null {
+  return value && typeof value === "object" ? (value as JsonRecord) : null;
+}
+
+function asString(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function asPositiveInt(value: unknown) {
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
+function pickUploadSessionId(payload: unknown) {
+  const record = asRecord(payload);
+  if (!record) return "";
+  const uploadSession =
+    record.uploadSession && typeof record.uploadSession === "object"
+      ? (record.uploadSession as JsonRecord)
+      : record.upload_session && typeof record.upload_session === "object"
+        ? (record.upload_session as JsonRecord)
+        : null;
+  return (
+    asString(record.uploadSessionId) ||
+    asString(record.upload_session_id) ||
+    asString(record.sessionId) ||
+    asString(record.session_id) ||
+    asString(uploadSession?.id) ||
+    asString(uploadSession?.uploadSessionId) ||
+    asString(uploadSession?.upload_session_id) ||
+    asString(record.id)
+  );
+}
+
+function pickPartSizeBytes(payload: unknown) {
+  const record = asRecord(payload);
+  if (!record) return 0;
+  return (
+    asPositiveInt(record.partSizeBytes) ||
+    asPositiveInt(record.part_size_bytes) ||
+    asPositiveInt(record.recommendedPartSizeBytes) ||
+    asPositiveInt(record.recommended_part_size_bytes) ||
+    asPositiveInt(record.partSize) ||
+    asPositiveInt(record.part_size)
+  );
+}
+
+function normalizeHeaders(value: unknown) {
+  const record = asRecord(value);
+  if (!record) return {};
+  const headers: Record<string, string> = {};
+  for (const [key, val] of Object.entries(record)) {
+    if (typeof val === "string" && val.trim()) {
+      headers[key] = val.trim();
+    }
+  }
+  return headers;
+}
+
+function normalizeUploadTarget(payload: unknown): UploadTarget | null {
+  const record = asRecord(payload);
+  if (!record) return null;
+  const uploadUrl =
+    asString(record.uploadUrl) ||
+    asString(record.upload_url) ||
+    asString(record.presignedUrl) ||
+    asString(record.presigned_url) ||
+    asString(record.signedUrl) ||
+    asString(record.signed_url) ||
+    asString(record.url);
+  if (!uploadUrl) return null;
+  const primaryHeaders = normalizeHeaders(record.headers);
+  const requiredHeaders = normalizeHeaders(record.requiredHeaders);
+  const requiredHeadersAlt = normalizeHeaders(record.required_headers);
+  const headers =
+    Object.keys(primaryHeaders).length > 0
+      ? primaryHeaders
+      : Object.keys(requiredHeaders).length > 0
+        ? requiredHeaders
+        : requiredHeadersAlt;
+  return { uploadUrl, headers };
+}
+
+function normalizeMultipartTarget(payload: unknown): MultipartUploadTarget | null {
+  const record = asRecord(payload);
+  if (!record) return null;
+  const upload = normalizeUploadTarget(record);
+  if (!upload) return null;
+  const partNumber =
+    asPositiveInt(record.partNumber) ||
+    asPositiveInt(record.part_number) ||
+    asPositiveInt(record.partNo) ||
+    asPositiveInt(record.part_no) ||
+    asPositiveInt(record.number);
+  if (!partNumber) return null;
+  return { ...upload, partNumber };
+}
+
+function pickSingleUploadTarget(payload: unknown): UploadTarget | null {
+  const direct = normalizeUploadTarget(payload);
+  if (direct) return direct;
+  const record = asRecord(payload);
+  if (!record) return null;
+  return (
+    normalizeUploadTarget(record.upload) ||
+    normalizeUploadTarget(record.target) ||
+    normalizeUploadTarget(record.file) ||
+    null
+  );
+}
+
+function pickMultipartTargets(payload: unknown, partNumbers: number[]) {
+  const fromArray = (value: unknown) =>
+    Array.isArray(value)
+      ? value.map((item) => normalizeMultipartTarget(item)).filter((item): item is MultipartUploadTarget => !!item)
+      : [];
+
+  const record = asRecord(payload);
+  const candidates = [
+    ...fromArray(payload),
+    ...fromArray(record?.parts),
+    ...fromArray(record?.items),
+    ...fromArray(record?.presignedParts),
+    ...fromArray(record?.presigned_parts),
+  ];
+
+  const partUrls = asRecord(record?.partUrls) || asRecord(record?.part_urls) || asRecord(record?.urls);
+  if (partUrls) {
+    for (const [key, value] of Object.entries(partUrls)) {
+      const url = asString(value);
+      const partNumber = asPositiveInt(key);
+      if (!url || !partNumber) continue;
+      candidates.push({ partNumber, uploadUrl: url, headers: {} });
+    }
+  }
+
+  const map = new Map<number, MultipartUploadTarget>();
+  for (const item of candidates) {
+    if (!partNumbers.includes(item.partNumber) || !item.uploadUrl) continue;
+    map.set(item.partNumber, item);
+  }
+  return partNumbers.map((partNumber) => map.get(partNumber) ?? null).filter((item): item is MultipartUploadTarget => !!item);
+}
+
+function normalizeEtag(value: string | null) {
+  const etag = value?.trim() ?? "";
+  return etag;
+}
+
 function normalizeView(value: string | null): AdminView {
-  return viewSet.has(value as AdminView) ? (value as AdminView) : "monitoring";
+  return viewSet.has(value as AdminView) ? (value as AdminView) : "knowledge";
 }
 
 function formatNumber(value: unknown) {
@@ -158,6 +374,15 @@ function formatDate(value: string | undefined) {
   return formatChinaDateTime(value) || "-";
 }
 
+function toFriendlyAdminError(error: unknown, fallback: string) {
+  const message = (error as Error)?.message?.trim?.() || "";
+  if (!message) return fallback;
+  if (message.includes("Unexpected document ingestion error")) {
+    return "后端文档入库服务异常，当前删除/上传可能失败，请稍后重试。";
+  }
+  return message;
+}
+
 function statusLabel(status: string | undefined) {
   const labels: Record<string, string> = {
     active: "生效中",
@@ -171,6 +396,11 @@ function statusLabel(status: string | undefined) {
     succeeded: "成功",
   };
   return labels[status || ""] ?? status ?? "-";
+}
+
+function isSuccessStatus(status: string | undefined) {
+  const normalized = (status ?? "").toLowerCase();
+  return ["active", "success", "succeeded", "ready", "completed", "done"].includes(normalized);
 }
 
 function MetricCard({
@@ -207,23 +437,26 @@ function MonitoringPanel() {
   const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
-    const results = await Promise.allSettled([
-      adminFetch<AdminOverview>("/api/admin/overview"),
-      adminFetch<AdminMetrics>("/api/admin/metrics"),
-      adminFetch<{ items: AuditLog[] }>("/api/admin/audit-logs"),
-      adminFetch<{ items: AiAnswer[] }>("/api/admin/ai-answers"),
-      adminFetch<{ items: RetrievalLog[] }>("/api/admin/retrieval-logs"),
-    ]);
-
-    if (results[0].status === "fulfilled") setOverview(results[0].value);
-    if (results[1].status === "fulfilled") setMetrics(results[1].value);
-    if (results[2].status === "fulfilled") setAuditLogs(results[2].value.items ?? []);
-    if (results[3].status === "fulfilled") setAiAnswers(results[3].value.items ?? []);
-    if (results[4].status === "fulfilled") setRetrievalLogs(results[4].value.items ?? []);
-
-    const failed = results.find((result) => result.status === "rejected");
-    if (failed?.status === "rejected") {
-      setError(failed.reason instanceof Error ? failed.reason.message : "加载失败");
+    try {
+      const data = await adminFetch<Record<string, unknown>>("/api/v1/ops/metrics");
+      const counters = asRecord(data.counters) ?? {};
+      setOverview({
+        stats: {
+          knowledge_bases: asPositiveInt(counters.knowledge_bases),
+          documents: asPositiveInt(counters.documents),
+          conversations: asPositiveInt(counters.conversations),
+        },
+      });
+      setMetrics({
+        request_count: asPositiveInt(counters.request_count),
+        error_count: asPositiveInt(counters.error_count),
+        p95_latency_ms: asPositiveInt(counters.p95_latency_ms),
+      });
+      setAuditLogs([]);
+      setAiAnswers([]);
+      setRetrievalLogs([]);
+    } catch (err) {
+      setError((err as Error)?.message || "加载失败");
     }
     setLoading(false);
   }, []);
@@ -238,7 +471,7 @@ function MonitoringPanel() {
   const stats = overview?.stats ?? {};
 
   return (
-    <section aria-label="监控与审计">
+    <section id="monitoring-overview" aria-label="监控与审计">
       <div className={styles.sectionHeader}>
         <div>
           <h1 className={styles.title}>监控与审计</h1>
@@ -263,6 +496,7 @@ function MonitoringPanel() {
 
       <div className={styles.panelGrid}>
         <DataTable
+          sectionId="monitoring-audit-logs"
           title="审计日志"
           columns={["动作", "目标", "IP", "时间"]}
           rows={auditLogs.slice(0, 8).map((log) => [
@@ -274,6 +508,7 @@ function MonitoringPanel() {
           empty="暂无审计日志。"
         />
         <DataTable
+          sectionId="monitoring-ai-answers"
           title="AI 回答记录"
           columns={["模型", "Token", "延迟", "状态"]}
           rows={aiAnswers.slice(0, 8).map((answer) => [
@@ -285,6 +520,7 @@ function MonitoringPanel() {
           empty="暂无 AI 回答记录。"
         />
         <DataTable
+          sectionId="monitoring-retrieval-logs"
           title="检索日志"
           columns={["问题", "命中", "延迟", "时间"]}
           rows={retrievalLogs.slice(0, 8).map((log) => [
@@ -303,26 +539,125 @@ function MonitoringPanel() {
 function KnowledgePanel() {
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
+  const [documentKbId, setDocumentKbId] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [scope, setScope] = useState<"private" | "public">("private");
+  const [scope, setScope] = useState<"private" | "public" | "official">("private");
   const [uploadKbId, setUploadKbId] = useState("");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadFileName, setUploadFileName] = useState("");
+  const [uploadStatus, setUploadStatus] = useState("");
   const [toast, setToast] = useState("");
+  const [activeKbId, setActiveKbId] = useState("");
+  const [kbDetail, setKbDetail] = useState<KnowledgeBase | null>(null);
+  const [kbDetailLoading, setKbDetailLoading] = useState(false);
+  const [kbDetailSaving, setKbDetailSaving] = useState(false);
+  const [kbDetailError, setKbDetailError] = useState("");
+  const [kbDetailDescription, setKbDetailDescription] = useState("");
+  const [kbDetailEditing, setKbDetailEditing] = useState(false);
+  const [kbDetailPosition, setKbDetailPosition] = useState({ left: 0, top: 0 });
+  const kbDetailCloseTimer = useRef<number | null>(null);
+  const kbDetailCache = useRef(new Map<string, KnowledgeBase>());
+  const activeKbIdRef = useRef("");
+  const kbDetailFocusedRef = useRef(false);
+
+  // Document jobs hover tooltip
+  const [jobDocId, setJobDocId] = useState("");
+  const [jobDocTitle, setJobDocTitle] = useState("");
+  const [jobs, setJobs] = useState<DocumentJob[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(false);
+  const [jobsError, setJobsError] = useState("");
+  const [jobsPosition, setJobsPosition] = useState({ left: 0, top: 0 });
+  const jobHoverTimer = useRef<number | null>(null);
+  const jobHoverDocId = useRef("");
+
+  const fetchDocumentJobs = useCallback(async (docId: string, docTitle: string) => {
+    if (!docId) return;
+    setJobsLoading(true);
+    setJobsError("");
+    setJobs([]);
+    try {
+      const data = await adminFetch<{ items: DocumentJob[] }>(
+        `/api/v1/documents/${encodeURIComponent(docId)}/jobs`
+      );
+      if (jobHoverDocId.current !== docId) return;
+      setJobs(data.items ?? []);
+    } catch (err) {
+      if (jobHoverDocId.current !== docId) return;
+      setJobsError((err as Error)?.message || "加载任务列表失败");
+    } finally {
+      if (jobHoverDocId.current === docId) setJobsLoading(false);
+    }
+  }, []);
+
+  const handleDocMouseEnter = useCallback((docId: string, docTitle: string, event: React.MouseEvent) => {
+    if (jobHoverTimer.current !== null) {
+      window.clearTimeout(jobHoverTimer.current);
+    }
+    const popoverW = 360;
+    const popoverH = 240;
+    const gap = 10;
+    const mouseX = event.clientX;
+    const mouseY = event.clientY;
+
+    // Center horizontally on mouse, show above mouse
+    let left = mouseX - popoverW / 2;
+    let top = mouseY - popoverH - gap;
+
+    // Clamp left to viewport
+    if (left < 8) left = 8;
+    if (left + popoverW > window.innerWidth - 8) {
+      left = window.innerWidth - popoverW - 8;
+    }
+    // If not enough room above, show below
+    if (top < 8) {
+      top = mouseY + gap;
+    }
+
+    setJobsPosition({ left, top });
+    jobHoverDocId.current = docId;
+    setJobDocId(docId);
+    setJobDocTitle(docTitle);
+    jobHoverTimer.current = window.setTimeout(() => {
+      void fetchDocumentJobs(docId, docTitle);
+    }, 200);
+  }, [fetchDocumentJobs]);
+
+  const handleDocMouseLeave = useCallback(() => {
+    if (jobHoverTimer.current !== null) {
+      window.clearTimeout(jobHoverTimer.current);
+      jobHoverTimer.current = null;
+    }
+    jobHoverDocId.current = "";
+    setJobDocId("");
+    setJobDocTitle("");
+    setJobs([]);
+    setJobsError("");
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const [kbData, docData] = await Promise.all([
-        adminFetch<{ items: KnowledgeBase[] }>("/api/admin/knowledge-bases"),
-        adminFetch<{ items: KnowledgeDocument[] }>("/api/admin/documents"),
-      ]);
-      setKnowledgeBases(kbData.items ?? []);
-      setDocuments(docData.items ?? []);
+      const kbData = await adminFetch<{ items: KnowledgeBase[] }>("/api/v1/knowledge-bases");
+      const kbs = kbData.items ?? [];
+      setKnowledgeBases(kbs);
+      kbDetailCache.current = new Map(kbs.map((kb) => [kb.id, kb]));
+      const docResults = await Promise.allSettled(
+        kbs.map((kb) =>
+          adminFetch<{ items: KnowledgeDocument[] }>(
+            `/api/v1/knowledge-bases/${encodeURIComponent(kb.id)}/documents`
+          ).then((docs) =>
+            (docs.items ?? []).map((doc) => ({ ...doc, knowledge_base_id: doc.knowledge_base_id || kb.id }))
+          )
+        )
+      );
+      setDocuments(
+        docResults.flatMap((result) => (result.status === "fulfilled" ? result.value : []))
+      );
     } catch (err) {
       setError((err as Error)?.message || "加载知识库失败");
     } finally {
@@ -343,6 +678,117 @@ function KnowledgePanel() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  const filteredDocuments = useMemo(() => {
+    if (!documentKbId) return documents;
+    return documents.filter((doc) => doc.knowledge_base_id === documentKbId);
+  }, [documents, documentKbId]);
+
+  const activeKnowledgeBase = useMemo(
+    () => knowledgeBases.find((kb) => kb.id === activeKbId) ?? null,
+    [activeKbId, knowledgeBases]
+  );
+
+  const clearKbDetailCloseTimer = () => {
+    if (kbDetailCloseTimer.current !== null) {
+      window.clearTimeout(kbDetailCloseTimer.current);
+      kbDetailCloseTimer.current = null;
+    }
+  };
+
+  const closeKbDetail = () => {
+    clearKbDetailCloseTimer();
+    activeKbIdRef.current = "";
+    kbDetailFocusedRef.current = false;
+    setActiveKbId("");
+    setKbDetailError("");
+    setKbDetailEditing(false);
+  };
+
+  const scheduleKbDetailClose = () => {
+    clearKbDetailCloseTimer();
+    kbDetailCloseTimer.current = window.setTimeout(() => {
+      if (kbDetailFocusedRef.current) return;
+      closeKbDetail();
+    }, 160);
+  };
+
+  const updateKbDetailPosition = (anchor: HTMLElement) => {
+    const rect = anchor.getBoundingClientRect();
+    const margin = 16;
+    const popoverWidth = Math.min(360, window.innerWidth - margin * 2);
+    const estimatedHeight = 210;
+    const left = Math.min(
+      Math.max(rect.left + rect.width / 2 - popoverWidth / 2, margin),
+      Math.max(margin, window.innerWidth - popoverWidth - margin)
+    );
+    const preferredTop = rect.top - estimatedHeight - 10;
+    const top = Math.min(
+      Math.max(preferredTop, margin),
+      Math.max(margin, window.innerHeight - estimatedHeight - margin)
+    );
+    setKbDetailPosition({ left, top });
+  };
+
+  const openKbDetail = (kb: KnowledgeBase, anchor: HTMLElement) => {
+    clearKbDetailCloseTimer();
+    updateKbDetailPosition(anchor);
+    activeKbIdRef.current = kb.id;
+    setActiveKbId(kb.id);
+    setKbDetailError("");
+    setKbDetailEditing(false);
+
+    const cached = kbDetailCache.current.get(kb.id) ?? kb;
+    setKbDetail(cached);
+    setKbDetailDescription(cached.description ?? "");
+
+    setKbDetailLoading(true);
+    void adminFetch<KnowledgeBase>(`/api/v1/knowledge-bases/${encodeURIComponent(kb.id)}`)
+      .then((detail) => {
+        kbDetailCache.current.set(kb.id, detail);
+        setKnowledgeBases((current) =>
+          current.map((item) => (item.id === kb.id ? { ...item, ...detail } : item))
+        );
+        if (activeKbIdRef.current !== kb.id) return;
+        setKbDetail(detail);
+        setKbDetailDescription(detail.description ?? "");
+      })
+      .catch((err) => {
+        if (activeKbIdRef.current !== kb.id) return;
+        setKbDetailError((err as Error)?.message || "加载知识库详情失败");
+      })
+      .finally(() => {
+        if (activeKbIdRef.current === kb.id) setKbDetailLoading(false);
+      });
+  };
+
+  const saveKbDescription = async (id: string) => {
+    if (!id || kbDetailSaving) return;
+    setKbDetailSaving(true);
+    setKbDetailError("");
+    try {
+      const updated = await adminFetch<KnowledgeBase>(
+        `/api/v1/knowledge-bases/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ description: kbDetailDescription }),
+        }
+      );
+      kbDetailCache.current.set(id, updated);
+      setKbDetail(updated);
+      setKbDetailDescription(updated.description ?? "");
+      setKnowledgeBases((current) =>
+        current.map((kb) => (kb.id === id ? { ...kb, ...updated } : kb))
+      );
+      setToast("描述已保存");
+      setKbDetailEditing(false);
+    } catch (err) {
+      setKbDetailError((err as Error)?.message || "保存描述失败");
+    } finally {
+      setKbDetailSaving(false);
+    }
+  };
+
   const createKb = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmedName = name.trim();
@@ -350,18 +796,25 @@ function KnowledgePanel() {
     setBusy("create-kb");
     setError("");
     try {
-      await adminFetch<KnowledgeBase>("/api/admin/knowledge-bases", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: trimmedName,
-          description: description.trim(),
-          scope,
-        }),
-      });
+      const isOfficial = scope === "official";
+      await adminFetch<KnowledgeBase>(
+        isOfficial ? "/api/v1/admin/official-knowledge-bases" : "/api/v1/knowledge-bases",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: trimmedName,
+            description: description.trim(),
+            ...(isOfficial
+              ? {}
+              : { visibility: scope === "public" ? "tenant_public" : "private" }),
+          }),
+        }
+      );
       setName("");
       setDescription("");
       setScope("private");
+      setToast("创建成功");
       await refresh();
     } catch (err) {
       setError((err as Error)?.message || "创建知识库失败");
@@ -374,21 +827,163 @@ function KnowledgePanel() {
     event.preventDefault();
     const form = event.currentTarget;
     const data = new FormData(form);
-    if (!uploadKbId || !uploadFileName || busy) return;
+    if (!uploadKbId || !uploadFile || busy) return;
     setBusy("upload-doc");
     setError("");
+    setUploadStatus("准备上传…");
     try {
-      await adminFetch<KnowledgeDocument>("/api/admin/documents", {
-        method: "POST",
-        body: data,
-      });
+      const title = String(data.get("title") ?? "").trim();
+      const sourceName = uploadFile.name || "upload.bin";
+      const ext = sourceName.includes(".") ? sourceName.slice(sourceName.lastIndexOf(".")) : "";
+      const fileName = title ? (title.includes(".") ? title : `${title}${ext}`) : sourceName;
+      const contentType = uploadFile.type || "application/octet-stream";
+
+      if (uploadFile.size < MULTIPART_THRESHOLD_BYTES) {
+        setUploadStatus("申请上传地址…");
+        const initiateData = await adminFetch<unknown>("/api/v1/uploads/initiate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            knowledgeBaseId: uploadKbId,
+            fileName,
+            fileSizeBytes: uploadFile.size,
+            contentType,
+          }),
+        });
+
+        const uploadSessionId = pickUploadSessionId(initiateData);
+        const uploadTarget = pickSingleUploadTarget(initiateData);
+        if (!uploadSessionId || !uploadTarget?.uploadUrl) {
+          throw new Error("上传地址响应缺少 uploadSessionId 或 uploadUrl");
+        }
+
+        setUploadStatus("上传文件中…");
+        const uploadHeaders = new Headers(uploadTarget.headers);
+        if (!uploadHeaders.has("Content-Type")) {
+          uploadHeaders.set("Content-Type", contentType);
+        }
+        const putResponse = await fetch(uploadTarget.uploadUrl, {
+          method: "PUT",
+          headers: uploadHeaders,
+          body: uploadFile,
+        });
+        if (!putResponse.ok) {
+          throw new Error(`文件上传失败（${putResponse.status}）`);
+        }
+        const etag = normalizeEtag(putResponse.headers.get("etag"));
+
+        setUploadStatus("提交上传完成…");
+        await adminFetch("/api/v1/uploads/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            uploadSessionId,
+            ...(etag ? { etag } : {}),
+            fileSizeBytes: uploadFile.size,
+          }),
+        });
+      } else {
+        setUploadStatus("初始化分片上传…");
+        const initData = await adminFetch<unknown>("/api/v1/uploads/multipart/initiate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            knowledgeBaseId: uploadKbId,
+            fileName,
+            fileSizeBytes: uploadFile.size,
+            contentType,
+          }),
+        });
+        const uploadSessionId = pickUploadSessionId(initData);
+        if (!uploadSessionId) {
+          throw new Error("分片上传初始化缺少 uploadSessionId");
+        }
+
+        const dynamicPartSize = pickPartSizeBytes(initData);
+        const partSize = Math.max(dynamicPartSize || DEFAULT_MULTIPART_PART_SIZE_BYTES, DEFAULT_MULTIPART_PART_SIZE_BYTES);
+        const totalParts = Math.ceil(uploadFile.size / partSize);
+        if (!totalParts || totalParts > MAX_MULTIPART_PARTS) {
+          throw new Error(`分片数量非法：${totalParts}`);
+        }
+        const partNumbers = Array.from({ length: totalParts }, (_, idx) => idx + 1);
+
+        let needAbort = true;
+        try {
+          setUploadStatus(`申请分片地址（共 ${totalParts} 片）…`);
+          const partsData = await adminFetch<unknown>("/api/v1/uploads/multipart/parts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ uploadSessionId, partNumbers }),
+          });
+          const uploadTargets = pickMultipartTargets(partsData, partNumbers);
+          if (uploadTargets.length !== partNumbers.length) {
+            throw new Error("分片地址数量不完整");
+          }
+          const targetMap = new Map(uploadTargets.map((item) => [item.partNumber, item]));
+          const completedParts: Array<{ partNumber: number; etag: string }> = [];
+
+          for (let i = 0; i < partNumbers.length; i += 1) {
+            const partNumber = partNumbers[i];
+            const target = targetMap.get(partNumber);
+            if (!target) throw new Error(`缺少第 ${partNumber} 片上传地址`);
+            setUploadStatus(`上传分片 ${i + 1}/${partNumbers.length}…`);
+
+            const start = (partNumber - 1) * partSize;
+            const end = Math.min(uploadFile.size, start + partSize);
+            const blob = uploadFile.slice(start, end);
+
+            const partHeaders = new Headers(target.headers);
+            if (!partHeaders.has("Content-Type")) {
+              partHeaders.set("Content-Type", contentType);
+            }
+
+            const partResponse = await fetch(target.uploadUrl, {
+              method: "PUT",
+              headers: partHeaders,
+              body: blob,
+            });
+            if (!partResponse.ok) {
+              throw new Error(`第 ${partNumber} 片上传失败（${partResponse.status}）`);
+            }
+            const etag = normalizeEtag(partResponse.headers.get("etag"));
+            if (!etag) {
+              throw new Error(`第 ${partNumber} 片响应缺少 etag`);
+            }
+            completedParts.push({ partNumber, etag });
+          }
+
+          setUploadStatus("提交分片合并…");
+          await adminFetch("/api/v1/uploads/multipart/complete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              uploadSessionId,
+              parts: completedParts,
+              fileSizeBytes: uploadFile.size,
+            }),
+          });
+          needAbort = false;
+        } finally {
+          if (needAbort) {
+            await fetchWithAdminAutoRefresh("/api/v1/uploads/multipart/abort", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ uploadSessionId }),
+            }).catch(() => {});
+          }
+        }
+      }
+
       form.reset();
       setUploadKbId("");
+      setUploadFile(null);
       setUploadFileName("");
+      setUploadStatus("");
       setToast("上传成功");
       await refresh();
     } catch (err) {
-      setError((err as Error)?.message || "上传文档失败");
+      setError(toFriendlyAdminError(err, "上传文档失败"));
+      setUploadStatus("");
     } finally {
       setBusy("");
     }
@@ -396,6 +991,7 @@ function KnowledgePanel() {
 
   const handleUploadFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
+    setUploadFile(file ?? null);
     setUploadFileName(file?.name ?? "");
   };
 
@@ -406,12 +1002,75 @@ function KnowledgePanel() {
     setBusy(id);
     setError("");
     try {
-      await adminFetch(`/api/admin/documents/${encodeURIComponent(id)}`, {
+      const response = await fetchWithAdminAutoRefresh(`/api/v1/documents/${encodeURIComponent(id)}`, {
         method: "DELETE",
       });
+      if (!response.ok) {
+        const json = (await response.json().catch(() => null)) as
+          | { message?: string }
+          | null;
+        throw new Error(json?.message || "删除文档失败");
+      }
+      setToast("删除成功");
       await refresh();
     } catch (err) {
-      setError((err as Error)?.message || "删除文档失败");
+      setError(toFriendlyAdminError(err, "删除文档失败"));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const deleteKnowledgeBase = async (id: string) => {
+    if (!id || busy) return;
+    const ok = window.confirm("确认删除（归档）这个知识库？");
+    if (!ok) return;
+    setBusy(`kb:${id}`);
+    setError("");
+    try {
+      const response = await fetchWithAdminAutoRefresh(
+        `/api/v1/knowledge-bases/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      );
+      if (!response.ok) {
+        const json = (await response.json().catch(() => null)) as
+          | { message?: string }
+          | null;
+        throw new Error(json?.message || "删除知识库失败");
+      }
+      if (uploadKbId === id) setUploadKbId("");
+      if (documentKbId === id) setDocumentKbId("");
+      setToast("删除成功");
+      await refresh();
+    } catch (err) {
+      setError(toFriendlyAdminError(err, "删除知识库失败"));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const publishKnowledgeBase = async (kb: KnowledgeBase) => {
+    if (!kb.id || busy) return;
+    if (kb.visibility === "official_public") {
+      setToast("该知识库已经公布");
+      return;
+    }
+    const ok = window.confirm(`确认将“${kb.name}”公布为官方知识库？`);
+    if (!ok) return;
+    setBusy(`publish:${kb.id}`);
+    setError("");
+    try {
+      await adminFetch<KnowledgeBase>("/api/v1/admin/official-knowledge-bases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: kb.name,
+          ...(kb.description?.trim() ? { description: kb.description.trim() } : {}),
+        }),
+      });
+      setToast("公布成功");
+      await refresh();
+    } catch (err) {
+      setError(toFriendlyAdminError(err, "公布知识库失败"));
     } finally {
       setBusy("");
     }
@@ -422,7 +1081,7 @@ function KnowledgePanel() {
     setBusy(id);
     setError("");
     try {
-      await adminFetch(`/api/admin/documents/${encodeURIComponent(id)}/retry-kb`, {
+      await adminFetch(`/api/v1/documents/${encodeURIComponent(id)}/reindex`, {
         method: "POST",
       });
       await refresh();
@@ -434,7 +1093,7 @@ function KnowledgePanel() {
   };
 
   return (
-    <section aria-label="知识库管理">
+    <section id="knowledge-overview" aria-label="知识库管理">
       {toast ? (
         <div className={styles.toast} role="status" aria-live="polite">
           {toast}
@@ -475,11 +1134,14 @@ function KnowledgePanel() {
             <select
               className={styles.input}
               value={scope}
-              onChange={(event) => setScope(event.target.value as "private" | "public")}
+              onChange={(event) =>
+                setScope(event.target.value as "private" | "public" | "official")
+              }
               aria-label="知识库范围"
             >
               <option value="private">private</option>
               <option value="public">public</option>
+              <option value="official">official</option>
             </select>
             <button className={styles.primaryBtn} type="submit" disabled={!name.trim() || !!busy}>
               创建知识库
@@ -516,10 +1178,11 @@ function KnowledgePanel() {
             <button
               className={styles.primaryBtn}
               type="submit"
-              disabled={!uploadKbId || !uploadFileName || !!busy}
+              disabled={!uploadKbId || !uploadFile || !!busy}
             >
               上传文档
             </button>
+            {uploadStatus ? <div className={styles.state}>{uploadStatus}</div> : null}
           </div>
         </form>
       </div>
@@ -533,20 +1196,290 @@ function KnowledgePanel() {
         />
       </div>
 
-      <DataTable
-        title="知识库"
-        columns={["名称", "范围", "状态", "更新时间"]}
-        rows={knowledgeBases.map((kb) => [
-          kb.name,
-          kb.scope ?? "-",
-          statusLabel(kb.status),
-          formatDate(kb.updated_at),
-        ])}
-        empty="暂无知识库。"
-      />
+      <div className={styles.tableBlock} id="knowledge-list">
+        <div className={styles.sectionTitle}>知识库</div>
+        <div className={`${styles.table} ${styles.knowledgeTable}`}>
+          <div className={`${styles.tableRow} ${styles.tableHead}`}>
+            <div>名称</div>
+            <div>范围</div>
+            <div>状态</div>
+            <div>更新时间</div>
+            <div>操作</div>
+          </div>
+          {knowledgeBases.length > 0 ? (
+            knowledgeBases.map((kb) => (
+              <div className={styles.tableRow} key={kb.id}>
+                <div
+                  className={styles.kbNameWrap}
+                  onMouseEnter={(event) => openKbDetail(kb, event.currentTarget)}
+                  onMouseLeave={scheduleKbDetailClose}
+                  onFocus={(event) => {
+                    if (
+                      !(event.relatedTarget instanceof Node) ||
+                      !event.currentTarget.contains(event.relatedTarget)
+                    ) {
+                      kbDetailFocusedRef.current = true;
+                      openKbDetail(kb, event.currentTarget);
+                    }
+                  }}
+                  onBlur={(event) => {
+                    if (
+                      !(event.relatedTarget instanceof Node) ||
+                      !event.currentTarget.contains(event.relatedTarget)
+                    ) {
+                      kbDetailFocusedRef.current = false;
+                      scheduleKbDetailClose();
+                    }
+                  }}
+                >
+                  <button className={styles.kbNameButton} type="button">
+                    {kb.name}
+                  </button>
+                </div>
+                <div>{kb.visibility === "official_public" ? "official" : kb.scope ?? "-"}</div>
+                <div>{statusLabel(kb.status)}</div>
+                <div>{formatDate(kb.updated_at)}</div>
+                <div className={styles.actionRow}>
+                  <select
+                    className={`${styles.input} ${styles.actionSelect}`}
+                    defaultValue=""
+                    disabled={!!busy}
+                    aria-label={`${kb.name} 操作`}
+                    onChange={(event) => {
+                      const { value } = event.target;
+                      event.target.value = "";
+                      if (value === "delete") {
+                        void deleteKnowledgeBase(kb.id);
+                        return;
+                      }
+                      if (value === "publish") {
+                        void publishKnowledgeBase(kb);
+                      }
+                    }}
+                  >
+                    <option value="" disabled>
+                      操作
+                    </option>
+                    <option value="delete">删除</option>
+                    <option value="publish" disabled={kb.visibility === "official_public"}>
+                      公布
+                    </option>
+                  </select>
+                </div>
+              </div>
+            ))
+          ) : (
+            <EmptyState text="暂无知识库。" />
+          )}
+        </div>
+      </div>
 
-      <div className={styles.tableBlock}>
-        <div className={styles.sectionTitle}>文档</div>
+      {activeKbId && activeKnowledgeBase && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              className={styles.kbDetailPopover}
+              style={{
+                left: kbDetailPosition.left,
+                top: kbDetailPosition.top,
+              }}
+              role="dialog"
+              aria-label="知识库详情"
+              onMouseEnter={clearKbDetailCloseTimer}
+              onMouseLeave={scheduleKbDetailClose}
+              onFocus={() => {
+                kbDetailFocusedRef.current = true;
+              }}
+              onBlur={(event) => {
+                if (
+                  !(event.relatedTarget instanceof Node) ||
+                  !event.currentTarget.contains(event.relatedTarget)
+                ) {
+                  kbDetailFocusedRef.current = false;
+                  scheduleKbDetailClose();
+                }
+              }}
+	            >
+	              <div className={styles.jobsHeader}>
+	                <div className={styles.jobsTitle}>
+	                  知识库 · {kbDetail?.name ?? activeKnowledgeBase.name}
+	                </div>
+	              </div>
+	              {kbDetailError ? (
+	                <div className={styles.kbDetailError}>{kbDetailError}</div>
+	              ) : null}
+	              {kbDetailLoading ? (
+	                <div className={styles.jobsLoading}>加载中…</div>
+	              ) : (
+	                <div className={styles.jobsList}>
+	                  <div className={styles.jobItem}>
+	                    <div className={styles.jobTopRow}>
+	                      <span className={styles.jobType}>知识库</span>
+		                      <span
+		                        className={`${styles.jobStatus} ${
+		                          isSuccessStatus(kbDetail?.status ?? activeKnowledgeBase.status)
+		                            ? styles.jobStatusActive
+		                            : ""
+		                        }`}
+		                      >
+		                        {statusLabel(kbDetail?.status ?? activeKnowledgeBase.status)}
+		                      </span>
+	                    </div>
+	                    <div className={styles.kbDetailInfo}>
+	                      <span>
+	                        范围：{(kbDetail?.visibility ?? activeKnowledgeBase.visibility) === "official_public"
+	                          ? "official"
+	                          : kbDetail?.scope ?? activeKnowledgeBase.scope ?? "-"}
+	                      </span>
+	                      <span>
+	                        创建：{formatDate(kbDetail?.created_at ?? activeKnowledgeBase.created_at)}
+	                      </span>
+		                      <span>
+		                        更新：{formatDate(kbDetail?.updated_at ?? activeKnowledgeBase.updated_at)}
+		                      </span>
+		                      <span className={styles.kbDescriptionLine}>
+		                        <span className={styles.kbDescriptionLabel}>描述：</span>
+		                        {kbDetailEditing ? (
+		                          <input
+		                            className={styles.kbDescriptionInput}
+		                            value={kbDetailDescription}
+		                            autoFocus
+		                            disabled={kbDetailSaving}
+		                            onChange={(event) => setKbDetailDescription(event.target.value)}
+		                            onKeyDown={(event) => {
+		                              if (event.key === "Enter") {
+		                                event.preventDefault();
+		                                void saveKbDescription(activeKnowledgeBase.id);
+		                              }
+		                              if (event.key === "Escape") {
+		                                setKbDetailDescription(
+		                                  kbDetail?.description ?? activeKnowledgeBase.description ?? ""
+		                                );
+		                                setKbDetailEditing(false);
+		                              }
+		                            }}
+		                          />
+		                        ) : (
+		                          <>
+		                            <span className={styles.kbDescriptionValue}>
+		                              {(kbDetail?.description ?? activeKnowledgeBase.description) || "-"}
+		                            </span>
+		                            <span className={styles.kbDescriptionMenuWrap}>
+		                              <button
+		                                className={styles.kbDescriptionDots}
+		                                type="button"
+		                                aria-label="描述操作"
+		                                onClick={(event) => {
+		                                  event.stopPropagation();
+		                                  clearKbDetailCloseTimer();
+		                                  setKbDetailDescription(
+		                                    kbDetail?.description ??
+		                                      activeKnowledgeBase.description ??
+		                                      ""
+		                                  );
+		                                  setKbDetailEditing(true);
+		                                }}
+		                              >
+		                                <span />
+		                                <span />
+		                                <span />
+		                              </button>
+		                            </span>
+		                          </>
+		                        )}
+		                      </span>
+		                    </div>
+		                  </div>
+	                </div>
+	              )}
+	            </div>,
+            document.body
+          )
+        : null}
+
+      {/* Document jobs tooltip */}
+      {jobDocId
+        ? createPortal(
+            <div
+              className={styles.jobsPopover}
+              style={{ left: `${jobsPosition.left}px`, top: `${jobsPosition.top}px` }}
+              onMouseEnter={() => {
+                if (jobHoverTimer.current !== null) {
+                  window.clearTimeout(jobHoverTimer.current);
+                  jobHoverTimer.current = null;
+                }
+              }}
+              onMouseLeave={handleDocMouseLeave}
+            >
+              <div className={styles.jobsHeader}>
+                <div className={styles.jobsTitle}>
+                  任务 · {jobDocTitle}
+                </div>
+              </div>
+              {jobsLoading ? (
+                <div className={styles.jobsLoading}>加载中…</div>
+              ) : jobsError ? (
+                <div className={styles.jobsError}>{jobsError}</div>
+              ) : jobs.length > 0 ? (
+                <div className={styles.jobsList}>
+                  {jobs.map((job) => (
+                    <div className={styles.jobItem} key={job.id}>
+                      <div className={styles.jobTopRow}>
+                        <span className={styles.jobType}>{job.type || "任务"}</span>
+	                        <span
+	                          className={`${styles.jobStatus} ${
+	                            isSuccessStatus(job.status) ? styles.jobStatusActive : ""
+	                          }`}
+	                        >
+	                          {statusLabel(job.status)}
+	                        </span>
+                      </div>
+                      {typeof job.progress === "number" && job.progress > 0 ? (
+                        <div className={styles.jobProgressBar}>
+                          <div
+                            className={styles.jobProgressFill}
+                            style={{ width: `${Math.min(100, job.progress)}%` }}
+                          />
+                        </div>
+                      ) : null}
+                      {job.error_message ? (
+                        <div className={styles.jobErrorMsg}>{job.error_message}</div>
+                      ) : null}
+                      <div className={styles.jobMeta}>
+                        {job.created_at ? (
+                          <span>创建：{formatDate(job.created_at)}</span>
+                        ) : null}
+                        {job.updated_at ? (
+                          <span>更新：{formatDate(job.updated_at)}</span>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className={styles.jobsEmpty}>暂无任务记录</div>
+              )}
+            </div>,
+            document.body
+          )
+        : null}
+
+      <div className={styles.tableBlock} id="knowledge-documents">
+        <div className={styles.sectionTitleRow}>
+          <div className={styles.sectionTitle}>文档</div>
+          <select
+            className={`${styles.input} ${styles.sectionSelect}`}
+            value={documentKbId}
+            onChange={(event) => setDocumentKbId(event.target.value)}
+            aria-label="按知识库筛选文档"
+          >
+            <option value="">按知识库查看</option>
+            {knowledgeBases.map((kb) => (
+              <option key={kb.id} value={kb.id}>
+                {kb.name}
+              </option>
+            ))}
+          </select>
+        </div>
         <div className={`${styles.table} ${styles.documentTable}`}>
           <div className={`${styles.tableRow} ${styles.tableHead}`}>
             <div>标题</div>
@@ -555,24 +1488,19 @@ function KnowledgePanel() {
             <div>分块</div>
             <div>操作</div>
           </div>
-          {documents.length > 0 ? (
-            documents.map((doc) => (
-              <div className={styles.tableRow} key={doc.id}>
+          {filteredDocuments.length > 0 ? (
+            filteredDocuments.map((doc) => (
+              <div
+                className={styles.tableRow}
+                key={doc.id}
+                onMouseEnter={(e) => handleDocMouseEnter(doc.id, doc.title || doc.id, e)}
+                onMouseLeave={handleDocMouseLeave}
+              >
                 <div className={styles.ellipsis}>{doc.title || doc.id}</div>
                 <div>{statusLabel(doc.parse_status)}</div>
                 <div>{statusLabel(doc.kb_status)}</div>
                 <div>{formatNumber(doc.chunk_count)}</div>
                 <div className={styles.actionRow}>
-                  {doc.kb_status === "failed" ? (
-                    <button
-                      className={styles.textBtn}
-                      type="button"
-                      disabled={!!busy}
-                      onClick={() => void retryDocument(doc.id)}
-                    >
-                      重试
-                    </button>
-                  ) : null}
                   <button
                     className={`${styles.textBtn} ${styles.dangerBtn}`}
                     type="button"
@@ -585,7 +1513,144 @@ function KnowledgePanel() {
               </div>
             ))
           ) : (
-            <EmptyState text="暂无文档。" />
+            <EmptyState text={documentKbId ? "该知识库暂无文档。" : "暂无文档。"} />
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function AuthorizationPanel() {
+  const [userId, setUserId] = useState("");
+  const [role, setRole] = useState<AdminRole>("Expert");
+  const [records, setRecords] = useState<RoleGrantRecord[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [toast, setToast] = useState("");
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(""), 2000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const roleCounts = useMemo(() => {
+    const counts = new Map<AdminRole, number>();
+    for (const item of adminRoleOptions) counts.set(item, 0);
+    for (const item of records) counts.set(item.role, (counts.get(item.role) ?? 0) + 1);
+    return counts;
+  }, [records]);
+
+  const grantRole = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmedUserId = userId.trim();
+    if (!trimmedUserId || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await adminFetch<{ user_id: string; role: AdminRole }>(
+        `/api/v1/admin/users/${encodeURIComponent(trimmedUserId)}/roles`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ role }),
+        }
+      );
+      const nextRecord: RoleGrantRecord = {
+        id: `${trimmedUserId}:${role}:${Date.now()}`,
+        user_id: trimmedUserId,
+        role,
+        granted_at: new Date().toISOString(),
+      };
+      setRecords((current) => [nextRecord, ...current].slice(0, 20));
+      setUserId("");
+      setToast("授权成功");
+    } catch (err) {
+      setError(toFriendlyAdminError(err, "授权失败"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section id="authorization-overview" aria-label="管理授权">
+      {toast ? (
+        <div className={styles.toast} role="status" aria-live="polite">
+          {toast}
+        </div>
+      ) : null}
+      <div className={styles.sectionHeader}>
+        <div>
+          <h1 className={styles.title}>管理授权</h1>
+          <p className={styles.subtitle}>为指定用户授予 User、Admin、Expert 或 Ops 角色。</p>
+        </div>
+      </div>
+
+      {error ? <div className={styles.error}>{error}</div> : null}
+
+      <div className={styles.formBand} id="authorization-grant">
+        <form className={`${styles.actionPanel} ${styles.wideActionPanel}`} onSubmit={grantRole}>
+          <div className={styles.actionPanelText}>
+            <div className={styles.actionPanelTitle}>角色授权</div>
+            <div className={styles.actionPanelHint}>输入用户 ID 后选择要授予的角色。</div>
+          </div>
+          <div className={styles.actionPanelFields}>
+            <input
+              className={styles.input}
+              value={userId}
+              onChange={(event) => setUserId(event.target.value)}
+              placeholder="用户 ID"
+            />
+            <select
+              className={styles.input}
+              value={role}
+              onChange={(event) => setRole(event.target.value as AdminRole)}
+              aria-label="授权角色"
+            >
+              {adminRoleOptions.map((item) => (
+                <option key={item} value={item}>
+                  {item}
+                </option>
+              ))}
+            </select>
+            <button
+              className={styles.primaryBtn}
+              type="submit"
+              disabled={!userId.trim() || busy}
+            >
+              {busy ? "授权中..." : "授予角色"}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className={styles.metricGrid}>
+        <MetricCard label="本次授权" value={formatNumber(records.length)} />
+        <MetricCard label="Admin" value={formatNumber(roleCounts.get("Admin") ?? 0)} />
+        <MetricCard label="Expert" value={formatNumber(roleCounts.get("Expert") ?? 0)} />
+      </div>
+
+      <div className={styles.tableBlock} id="authorization-records">
+        <div className={styles.sectionTitle}>授权记录</div>
+        <div className={`${styles.table} ${styles.authorizationTable}`}>
+          <div className={`${styles.tableRow} ${styles.tableHead}`}>
+            <div>用户 ID</div>
+            <div>角色</div>
+            <div>授权时间</div>
+            <div>状态</div>
+          </div>
+          {records.length > 0 ? (
+            records.map((item) => (
+              <div className={styles.tableRow} key={item.id}>
+                <div className={`${styles.ellipsis} ${styles.mono}`}>{item.user_id}</div>
+                <div>{item.role}</div>
+                <div>{formatDate(item.granted_at)}</div>
+                <div>成功</div>
+              </div>
+            ))
+          ) : (
+            <EmptyState text="暂无授权记录。" />
           )}
         </div>
       </div>
@@ -603,18 +1668,8 @@ function PlansPanel() {
   const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
-    try {
-      const data = await adminFetch<{ items: SubscriptionPlan[] }>(
-        "/api/admin/subscription-plans"
-      );
-      const next = data.items ?? [];
-      next.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
-      setPlans(next);
-    } catch (err) {
-      setError((err as Error)?.message || "加载订阅计划失败");
-    } finally {
-      setLoading(false);
-    }
+    setPlans([]);
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -646,20 +1701,11 @@ function PlansPanel() {
 
     setBusy("create-plan");
     setError("");
-    try {
-      await adminFetch("/api/admin/subscription-plans", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      form.reset();
-      setCreateOpen(false);
-      await refresh();
-    } catch (err) {
-      setError((err as Error)?.message || "创建计划失败");
-    } finally {
-      setBusy("");
-    }
+    void payload;
+    form.reset();
+    setCreateOpen(false);
+    setError("当前接口清单未开放订阅计划接口");
+    setBusy("");
   };
 
   const togglePlan = async (plan: SubscriptionPlan) => {
@@ -667,22 +1713,13 @@ function PlansPanel() {
     const nextStatus = plan.status === "active" ? "inactive" : "active";
     setBusy(plan.code);
     setError("");
-    try {
-      await adminFetch(`/api/admin/subscription-plans/${encodeURIComponent(plan.code)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      await refresh();
-    } catch (err) {
-      setError((err as Error)?.message || "更新计划失败");
-    } finally {
-      setBusy("");
-    }
+    void nextStatus;
+    setError("当前接口清单未开放订阅计划接口");
+    setBusy("");
   };
 
   return (
-    <section aria-label="订阅计划管理">
+    <section id="plans-overview" aria-label="订阅计划管理">
       <div className={styles.sectionHeader}>
         <div>
           <h1 className={styles.title}>订阅计划管理</h1>
@@ -888,17 +1925,8 @@ function OrdersPanel() {
   const refresh = useCallback(async () => {
     setLoading(true);
     setError("");
-    try {
-      const data = await adminFetch<{ items: PaymentOrder[] }>(
-        "/api/admin/billing/orders"
-      );
-      setOrders(data.items ?? []);
-    } catch (err) {
-      setOrders([]);
-      setError((err as Error)?.message || "加载订单失败");
-    } finally {
-      setLoading(false);
-    }
+    setOrders([]);
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -914,29 +1942,14 @@ function OrdersPanel() {
     setBusy(id);
     setError("");
     setMessage("");
-    try {
-      await adminFetch(`/api/admin/billing/orders/${encodeURIComponent(id)}/refund`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          amount: amount ? Number(amount) : 0,
-          reason: reason?.trim() || "管理员退款",
-        }),
-      });
-      setMessage("退款请求已提交");
-      setManualOrderNo("");
-      setManualAmount("");
-      setManualReason("");
-      await refresh();
-    } catch (err) {
-      setError((err as Error)?.message || "退款失败");
-    } finally {
-      setBusy("");
-    }
+    void amount;
+    void reason;
+    setError("当前接口清单未开放订单接口");
+    setBusy("");
   };
 
   return (
-    <section aria-label="订单管理">
+    <section id="orders-overview" aria-label="订单管理">
       <div className={styles.sectionHeader}>
         <div>
           <h1 className={styles.title}>订单管理</h1>
@@ -983,7 +1996,7 @@ function OrdersPanel() {
         </button>
       </form>
 
-      <div className={styles.tableBlock}>
+      <div className={styles.tableBlock} id="orders-list">
         <div className={styles.sectionTitle}>订单列表</div>
         <div className={`${styles.table} ${styles.orderTable}`}>
           <div className={`${styles.tableRow} ${styles.tableHead}`}>
@@ -1031,18 +2044,20 @@ function OrdersPanel() {
 }
 
 function DataTable({
+  sectionId,
   title,
   columns,
   rows,
   empty,
 }: {
+  sectionId?: string;
   title: string;
   columns: string[];
   rows: string[][];
   empty: string;
 }) {
   return (
-    <div className={styles.tableBlock}>
+    <div className={styles.tableBlock} id={sectionId}>
       <div className={styles.sectionTitle}>{title}</div>
       <div className={styles.table}>
         <div
@@ -1080,13 +2095,71 @@ export default function AdminClient() {
   const searchParams = useSearchParams();
   const view = normalizeView(searchParams.get("view"));
   const activeView = adminViews.find((item) => item.id === view) ?? adminViews[0];
+  const sectionNav = adminSections[view] ?? adminSections.knowledge;
+  const [activeSectionId, setActiveSectionId] = useState(sectionNav[0]?.id ?? "");
+  const contentRef = useRef<HTMLDivElement | null>(null);
 
   const panel = useMemo(() => {
     if (view === "knowledge") return <KnowledgePanel />;
+    if (view === "authorization") return <AuthorizationPanel />;
     if (view === "plans") return <PlansPanel />;
     if (view === "orders") return <OrdersPanel />;
     return <MonitoringPanel />;
   }, [view]);
+
+  useEffect(() => {
+    setActiveSectionId(sectionNav[0]?.id ?? "");
+  }, [view, sectionNav]);
+
+  useEffect(() => {
+    const contentNode = contentRef.current;
+    if (!contentNode || sectionNav.length === 0) return;
+
+    let raf = 0;
+    const updateActiveByScroll = () => {
+      raf = 0;
+      const currentTop = contentNode.scrollTop + 28;
+      let candidate = sectionNav[0]?.id ?? "";
+      for (const section of sectionNav) {
+        const element = contentNode.querySelector(`#${section.id}`) as HTMLElement | null;
+        if (!element) continue;
+        if (element.offsetTop <= currentTop) candidate = section.id;
+      }
+      if (candidate) {
+        setActiveSectionId((previous) => (candidate !== previous ? candidate : previous));
+      }
+    };
+
+    const onScroll = () => {
+      if (raf) return;
+      raf = window.requestAnimationFrame(updateActiveByScroll);
+    };
+
+    contentNode.addEventListener("scroll", onScroll, { passive: true });
+    updateActiveByScroll();
+    return () => {
+      contentNode.removeEventListener("scroll", onScroll);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [sectionNav]);
+
+  const scrollToSection = useCallback(
+    (sectionID: string) => {
+      const contentNode = contentRef.current;
+      if (!contentNode) return;
+      const target = contentNode.querySelector(`#${sectionID}`) as HTMLElement | null;
+      if (!target) return;
+
+      const contentRect = contentNode.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const top = contentNode.scrollTop + (targetRect.top - contentRect.top) - 8;
+      contentNode.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      // Safari occasionally ignores the manual top calculation in nested scroll containers.
+      target.scrollIntoView({ behavior: "smooth", block: "start", inline: "nearest" });
+      setActiveSectionId(sectionID);
+    },
+    []
+  );
 
   return (
     <div className={shell.frame}>
@@ -1131,7 +2204,25 @@ export default function AdminClient() {
             </header>
 
             <div className={styles.layout}>
-              <div className={styles.content} aria-label="内容区">
+              <nav className={styles.side} aria-label="当前页面目录">
+                {sectionNav.map((item) => (
+                  <button
+                    key={`admin-section-${item.id}`}
+                    className={`${styles.sideItem} ${
+                      activeSectionId === item.id ? styles.sideItemActive : ""
+                    }`}
+                    type="button"
+                    onClick={() => scrollToSection(item.id)}
+                  >
+                    <span className={styles.sideItemLabel}>{item.label}</span>
+                  </button>
+                ))}
+              </nav>
+              <div
+                className={styles.content}
+                aria-label="内容区"
+                ref={contentRef}
+              >
                 <div className={styles.contentInner}>{panel}</div>
               </div>
             </div>

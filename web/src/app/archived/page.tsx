@@ -1,7 +1,6 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import ArchivedClient from "./ArchivedClient";
-import { apiFetch } from "@/lib/backend";
 
 type Conversation = {
   id: string;
@@ -19,17 +18,12 @@ export default async function ArchivedPage() {
 
   const displayName = cookieStore.get("ima_user_display_name")?.value ?? "用户";
 
-  let items: Conversation[] = [];
-  try {
-    const data = await apiFetch<{ items: Conversation[] }>("/conversations?status=archived", {
-      method: "GET",
-      user: true,
-    });
-    items = Array.isArray(data.items) ? data.items : [];
-  } catch {
-    items = [];
-  }
-
-  return <ArchivedClient initialDisplayName={displayName} initialItems={items} />;
+  const items: Conversation[] = [];
+  return (
+    <ArchivedClient
+      initialDisplayName={displayName}
+      initialItems={items}
+      archiveSupported={false}
+    />
+  );
 }
-

@@ -1,10 +1,6 @@
 "use client";
 
-import { useState } from "react";
 import { useRouter } from "next/navigation";
-import BillingAnalyticsPanel from "../_components/BillingAnalyticsPanel";
-import BillingOrdersPanel from "../_components/BillingOrdersPanel";
-import BillingPanel from "../_components/BillingPanel";
 import UserAvatarMenu from "../_components/UserAvatarMenu";
 import shell from "../page.module.css";
 import styles from "./page.module.css";
@@ -15,7 +11,6 @@ export default function SubscribeClient({
   initialDisplayName: string;
 }) {
   const router = useRouter();
-  const [view, setView] = useState<"plans" | "orders" | "analytics">("plans");
 
   return (
     <div className={shell.frame}>
@@ -61,47 +56,17 @@ export default function SubscribeClient({
 
             <div className={styles.layout}>
               <nav className={styles.side} aria-label="订阅导航">
-                <button
-                  className={`${styles.sideItem} ${
-                    view === "plans" ? styles.sideItemActive : ""
-                  }`}
-                  type="button"
-                  onClick={() => setView("plans")}
-                >
-                  订阅方案
-                </button>
-                <button
-                  className={`${styles.sideItem} ${
-                    view === "orders" ? styles.sideItemActive : ""
-                  }`}
-                  type="button"
-                  onClick={() => setView("orders")}
-                >
-                  订单记录
-                </button>
-                <button
-                  className={`${styles.sideItem} ${
-                    view === "analytics" ? styles.sideItemActive : ""
-                  }`}
-                  type="button"
-                  onClick={() => setView("analytics")}
-                >
-                  订阅分析
+                <button className={`${styles.sideItem} ${styles.sideItemActive}`} type="button">
+                  订阅
                 </button>
               </nav>
 
               <div className={styles.content} aria-label="内容区">
                 <div className={styles.contentInner}>
-                  {view === "plans" ? (
-                    <BillingPanel />
-                  ) : view === "orders" ? (
-                    <BillingOrdersPanel />
-                  ) : (
-                    <BillingAnalyticsPanel
-                      onViewOrders={() => setView("orders")}
-                      onViewPlans={() => setView("plans")}
-                    />
-                  )}
+                  <section className={styles.emptyPanel} aria-label="订阅暂不可用">
+                    <h1 className={styles.title}>订阅暂不可用</h1>
+                    <p className={styles.subtitle}>当前接口清单未开放订阅和订单能力。</p>
+                  </section>
                 </div>
               </div>
             </div>

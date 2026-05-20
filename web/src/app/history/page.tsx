@@ -23,18 +23,12 @@ export default async function HistoryPage() {
   let items: Conversation[] = [];
   let archivedItems: Conversation[] = [];
   try {
-    const [activeData, archivedData] = await Promise.all([
-      apiFetch<{ items: Conversation[] }>("/conversations", {
-        method: "GET",
-        session: true,
-      }),
-      apiFetch<{ items: Conversation[] }>("/conversations?status=archived", {
-        method: "GET",
-        session: true,
-      }),
-    ]);
+    const activeData = await apiFetch<{ items: Conversation[] }>("/chat/sessions", {
+      method: "GET",
+      session: true,
+    });
     items = Array.isArray(activeData.items) ? activeData.items : [];
-    archivedItems = Array.isArray(archivedData.items) ? archivedData.items : [];
+    archivedItems = [];
   } catch {
     items = [];
     archivedItems = [];
